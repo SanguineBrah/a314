@@ -391,7 +391,7 @@ class Session(object):
         sound = piaudio_listening()
         self.delay = float(self.config.get('av_delay', AV_DELAY)) if sound else 0.0
         self.player = Player(url, self.height, sound)
-        logger.info('Playing %s, %s', item_id, 'with sound' if sound else 'without sound (PiAudio not running)')
+        logger.info('Playing %s, %s', ref, 'with sound' if sound else 'without sound (PiAudio not running)')
         if not sound:
             self.tell('No sound: start PiAudio on the Amiga for it')
 
@@ -406,7 +406,15 @@ class Session(object):
         while len(data) >= 2:
             kind, length = data[:1], data[1]
             payload, data = data[2:2 + length], data[2 + length:]
-            self.message(kind, payload)
+            try:
+                self.message(kind, payload)
+            except Exception:
+                # A bug here mustn't take the service (and PiTV's stream)
+                # down: say so, and end what was playing
+                logger.exception('Error handling %r', kind)
+                self.stop()
+                self.tell('The pitv service had an error (see journalctl -u a314d on the Pi)')
+                self.end_item()
             if self.stream_id not in self.service.sessions:
                 break                       # reset: the rest is for nobody
 
