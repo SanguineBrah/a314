@@ -39,10 +39,12 @@ frames a second (about 1.5 MB/s) came through.
 
 ## Using PiTV
 
-Double-click PiTV (in Utilities). The first time, click Server... and
+Double-click PiTV (in Utilities). The first time, click Settings... and
 give the Jellyfin server (e.g. `192.168.1.2`; Jellyfin's port 8096 is
 added), the user name and the password; the Pi tries them and keeps
-them, and the password stays on the Pi.
+them, and the password stays on the Pi. Tick "Play the next episode of
+a series" for the next episode to play when one ends (it is off at
+first).
 
 The window lists the server's libraries. Click a folder (a series, a
 season) to open it, and Back to go up; type in Find and press Return to

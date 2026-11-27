@@ -26,7 +26,10 @@
 # set the pace: the service takes frames from ffmpeg only as PiTV asks.
 #
 # Settings: /etc/opt/a314/pitv.conf (JSON), e.g.
-#   {"server": "http://192.168.1.2:8096", "user": "amiga", "password": "..."}
+#   {"server": "http://192.168.1.2:8096", "user": "amiga", "password": "...",
+#    "autoplay": true}
+# autoplay: when an episode of a series ends, the next one plays (default:
+# off; PiTV's settings window sets it).
 #
 # Messages are framed: a type byte, a length byte, then that many bytes.
 # Items are named by keys, "#<n>", which the service gives out as it lists
@@ -47,9 +50,10 @@
 #   'V' step.b             play the next episode of the series (1) or the
 #                         one before (255)
 #   'G'                    the settings (answered with 'C')
-#   'C' server TAB user TAB password
-#                         new settings: they are tried, and saved if the
-#                         server accepts them (answered with 'K')
+#   'C' server TAB user TAB password TAB autoplay
+#                         new settings (autoplay '1' or '0'): they are
+#                         tried, and saved if the server accepts them
+#                         (answered with 'K')
 # Pi -> Amiga:
 #   'I' kind key.w name    an entry of a list; kind 'F' (a folder) or 'V'
 #   'D' count.w            the end of a list
@@ -64,7 +68,8 @@
 #                         1 paused, 2 starting; episodes: bit 0, there is
 #                         an episode before this one, bit 1, one after
 #   'T' text               a message for the user
-#   'C' server TAB user    the settings (not the password)
+#   'C' server TAB user TAB autoplay
+#                         the settings (not the password)
 #   'K' ok.b               the new settings were saved (1) or not (0),
 #                         after a 'T' that says why
 
@@ -83,6 +88,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import uuid
 
 from a314d import A314d
 
@@ -241,7 +247,10 @@ class Jellyfin(object):
             'VideoCodec': 'h264', 'AudioCodec': 'aac',
             'MaxWidth': max_width, 'MaxHeight': max_height, 'VideoBitrate': 700000,
             'AudioBitrate': 96000, 'AudioChannels': 2, 'TranscodingMaxAudioChannels': 2,
-            'StartTimeTicks': int(start * 1e7), 'api_key': self.token})
+            'StartTimeTicks': int(start * 1e7), 'api_key': self.token,
+            # A session of its own for each stream: otherwise Jellyfin may
+            # give an earlier transcode of the item (from another place)
+            'PlaySessionId': uuid.uuid4().hex})
         return '%s/Videos/%s/stream.ts?%s' % (self.server, urllib.parse.quote(item_id), q)
 
 
@@ -464,18 +473,21 @@ class Session(object):
 
     def settings(self, kind, payload):
         if kind == b'G':
-            text = '%s\t%s' % (self.config.get('server', ''), self.config.get('user', ''))
+            text = '%s\t%s\t%s' % (self.config.get('server', ''), self.config.get('user', ''),
+                '1' if self.config.get('autoplay') else '0')
             self.send(b'C', latin1(text).encode('latin-1')[:250])
             return
         parts = payload.decode('latin-1').split('\t')
-        if len(parts) != 3:
+        if len(parts) not in (3, 4):
             return
-        server, user, password = (p.strip() for p in parts)
+        server, user, password = (p.strip() for p in parts[:3])
         if server and '://' not in server:
             server = 'http://' + server
         if server.count(':') < 2:
             server += ':8096'            # Jellyfin's port
         config = dict(self.config, server=server, user=user)
+        if len(parts) == 4:
+            config['autoplay'] = parts[3].strip() == '1'
         if password or not self.config.get('password'):
             config['password'] = password
         try:
@@ -618,6 +630,13 @@ class Session(object):
         else:
             self.start_player(to)
 
+    def next_episode(self):
+        """The episode to play when this one ends, with autoplay on"""
+        if not self.config.get('autoplay') or self.item not in self.episodes:
+            return None
+        n = self.episodes.index(self.item) + 1
+        return self.episodes[n] if n < len(self.episodes) else None
+
     def episode(self, step):
         """Plays the next episode (step 1) or the one before (-1)"""
         if not self.item or self.item not in self.episodes or (not self.player and not self.paused):
@@ -687,6 +706,12 @@ class Session(object):
         if not chunk:
             if self.played:
                 logger.info('The item has ended')
+                following = self.next_episode()
+                if following:
+                    # PiTV goes on showing frames, from the next episode
+                    self.stop()
+                    self.play_item(following, episode=True)
+                    return
                 self.item = None
             else:
                 logger.warning('Nothing came from ffmpeg for the item')

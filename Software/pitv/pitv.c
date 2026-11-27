@@ -159,18 +159,20 @@ static ULONG frames_shown;
 #define ID_S_SAVE 4
 #define ID_S_CANCEL 5
 #define ID_S_STATUS 6
+#define ID_S_AUTOPLAY 7
 
 static const struct GuiItem settings_items[] = {
 	{ GUI_STRING, ID_S_SERVER, 10, 0, 40, 1, "_Server", 100 },
 	{ GUI_STRING, ID_S_USER, 10, 1, 40, 1, "_User", 60 },
 	{ GUI_STRING, ID_S_PASS, 10, 2, 40, 1, "Pass_word", 60 },
-	{ GUI_BUTTON, ID_S_SAVE, 0, 3, 14, 1, "Sa_ve", 0 },
-	{ GUI_BUTTON, ID_S_CANCEL, 36, 3, 14, 1, "_Cancel", 0 },
-	{ GUI_TEXT, ID_S_STATUS, 0, 4, 50, 1, NULL, 0 },
+	{ GUI_CHECKBOX, ID_S_AUTOPLAY, 10, 3, 40, 1, "Play the _next episode of a series", 0 },
+	{ GUI_BUTTON, ID_S_SAVE, 0, 4, 14, 1, "Sa_ve", 0 },
+	{ GUI_BUTTON, ID_S_CANCEL, 36, 4, 14, 1, "_Cancel", 0 },
+	{ GUI_TEXT, ID_S_STATUS, 0, 5, 50, 1, NULL, 0 },
 };
 
 static struct Gui *settings_gui;
-static char settings[256];      /* server TAB user, from the Pi */
+static char settings[256];      /* server TAB user TAB autoplay, from the Pi */
 static int saved = -1;          /* the answer to new settings */
 
 /* The list's height is set for the Workbench screen (LIST_ROWS on a tall
@@ -183,7 +185,7 @@ static struct GuiItem items[] = {
 	{ GUI_BUTTON, ID_BACK, 0, 2 + LIST_ROWS, 14, 1, "_Back", 0 },
 	{ GUI_BUTTON, ID_PLAY, 42, 2 + LIST_ROWS, 14, 1, "_Play", 0 },
 	{ GUI_TEXT, ID_STATUS, 0, 3 + LIST_ROWS, 56, 1, NULL, 0 },
-	{ GUI_BUTTON, ID_SERVER, 21, 2 + LIST_ROWS, 14, 1, "_Server...", 0 },
+	{ GUI_BUTTON, ID_SERVER, 21, 2 + LIST_ROWS, 14, 1, "_Settings...", 0 },
 };
 
 static void fit_window(void)
@@ -1143,7 +1145,7 @@ static BOOL edit_settings(void)
 	BOOL done = FALSE, changed = FALSE;
 	char *tab;
 
-	settings_gui = gui_open("PiTV Server", settings_items,
+	settings_gui = gui_open("PiTV Settings", settings_items,
 		sizeof(settings_items) / sizeof(settings_items[0]), NULL);
 	if (!settings_gui)
 		return FALSE;
@@ -1157,7 +1159,13 @@ static BOOL edit_settings(void)
 	}
 	tab = strchr(settings, '\t');
 	if (tab) {
+		char *tab2;
 		*tab = 0;
+		tab2 = strchr(tab + 1, '\t');
+		if (tab2) {
+			*tab2 = 0;
+			gui_set_check(settings_gui, ID_S_AUTOPLAY, tab2[1] == '1');
+		}
 		gui_set_text(settings_gui, ID_S_SERVER, settings);
 		gui_set_text(settings_gui, ID_S_USER, tab + 1);
 	}
@@ -1176,9 +1184,10 @@ static BOOL edit_settings(void)
 				const char *server = gui_get_text(settings_gui, ID_S_SERVER);
 				const char *user = gui_get_text(settings_gui, ID_S_USER);
 				const char *pass = gui_get_text(settings_gui, ID_S_PASS);
-				if (strlen(server) + strlen(user) + strlen(pass) + 2 >= sizeof(text))
+				if (strlen(server) + strlen(user) + strlen(pass) + 4 >= sizeof(text))
 					continue;
-				sprintf(text, "%s\t%s\t%s", server, user, pass);
+				sprintf(text, "%s\t%s\t%s\t%c", server, user, pass,
+					gui_get_check(settings_gui, ID_S_AUTOPLAY) ? '1' : '0');
 				gui_set_text(settings_gui, ID_S_STATUS, "Trying the server...");
 				saved = -1;
 				if (send_msg(MSG_SETTINGS, text, strlen(text)) && wait_answer(&saved, -1) && saved == 1) {
