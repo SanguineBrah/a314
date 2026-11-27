@@ -407,6 +407,8 @@ class Session(object):
             kind, length = data[:1], data[1]
             payload, data = data[2:2 + length], data[2 + length:]
             self.message(kind, payload)
+            if self.stream_id not in self.service.sessions:
+                break                       # reset: the rest is for nobody
 
     def message(self, kind, payload):
         if kind == b'H':
