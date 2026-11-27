@@ -55,6 +55,8 @@
 #define MSG_PLAY 'P'    /* key */
 #define MSG_FRAME 'F'   /* buffer: fill that buffer */
 #define MSG_STOP 'X'    /* stop playing (answered with MSG_END) */
+#define MSG_GET 'G'     /* the settings (answered with MSG_SETTINGS) */
+#define MSG_SETTINGS 'C' /* server TAB user TAB password: new settings */
 /* Pi -> Amiga */
 #define MSG_ENTRY 'I'   /* kind ('F' folder, 'V' video), key.w, name */
 #define MSG_DONE 'D'    /* count.w: the end of a list */
@@ -62,6 +64,8 @@
 #define MSG_NONE 'N'    /* nothing to show this time */
 #define MSG_END 'E'     /* playing has ended: nothing more will be written */
 #define MSG_TEXT 'T'    /* a message for the user (e.g. an error) */
+/* MSG_SETTINGS: server TAB user (from the Pi: no password) */
+#define MSG_SAVED 'K'   /* 1: the new settings were saved, 0: not */
 
 #define PROTOCOL_VERSION 2
 
@@ -109,6 +113,28 @@ static ULONG frames_shown;
 #define ID_BACK 4
 #define ID_PLAY 5
 #define ID_STATUS 6
+#define ID_SERVER 7
+
+/* The settings window */
+#define ID_S_SERVER 1
+#define ID_S_USER 2
+#define ID_S_PASS 3
+#define ID_S_SAVE 4
+#define ID_S_CANCEL 5
+#define ID_S_STATUS 6
+
+static const struct GuiItem settings_items[] = {
+	{ GUI_STRING, ID_S_SERVER, 10, 0, 40, 1, "_Server", 100 },
+	{ GUI_STRING, ID_S_USER, 10, 1, 40, 1, "_User", 60 },
+	{ GUI_STRING, ID_S_PASS, 10, 2, 40, 1, "Pass_word", 60 },
+	{ GUI_BUTTON, ID_S_SAVE, 0, 3, 14, 1, "Sa_ve", 0 },
+	{ GUI_BUTTON, ID_S_CANCEL, 36, 3, 14, 1, "_Cancel", 0 },
+	{ GUI_TEXT, ID_S_STATUS, 0, 4, 50, 1, NULL, 0 },
+};
+
+static struct Gui *settings_gui;
+static char settings[256];      /* server TAB user, from the Pi */
+static int saved = -1;          /* the answer to new settings */
 
 /* The list's height is set for the Workbench screen (LIST_ROWS on a tall
    one, less on a 200 or 256 line one) */
@@ -120,6 +146,7 @@ static struct GuiItem items[] = {
 	{ GUI_BUTTON, ID_BACK, 0, 2 + LIST_ROWS, 14, 1, "_Back", 0 },
 	{ GUI_BUTTON, ID_PLAY, 42, 2 + LIST_ROWS, 14, 1, "_Play", 0 },
 	{ GUI_TEXT, ID_STATUS, 0, 3 + LIST_ROWS, 56, 1, NULL, 0 },
+	{ GUI_BUTTON, ID_SERVER, 21, 2 + LIST_ROWS, 14, 1, "_Server...", 0 },
 };
 
 static void fit_window(void)
@@ -129,7 +156,7 @@ static void fit_window(void)
 	if (GetScreenData((APTR)&wb, sizeof(wb), WBENCHSCREEN, NULL) && wb.Height < 400)
 		rows = wb.Height < 256 ? 6 : 8;
 	items[1].h = rows;
-	for (i = 2; i < 6; i++)
+	for (i = 2; i < 7; i++)
 		items[i].y = (i == 2 ? 1 : i == 5 ? 3 : 2) + rows;
 }
 
@@ -387,10 +414,20 @@ static void handle_message(UBYTE kind, UBYTE *payload, int length)
 		ended = TRUE;
 		waiting_frame = FALSE;
 		break;
+	case MSG_SETTINGS:
+		memcpy(settings, payload, length);
+		settings[length] = 0;
+		break;
+	case MSG_SAVED:
+		saved = length ? payload[0] : 0;
+		break;
 	case MSG_TEXT:
 		memcpy(message, payload, length);
 		message[length] = 0;
-		if (!gui)
+		if (settings_gui) {
+			gui_set_text(settings_gui, ID_S_STATUS, message);
+			message[0] = 0;
+		} else if (!gui)
 			say("%s\n", message);
 		else if (!playing && !loading) {
 			set_status(message);
@@ -682,6 +719,75 @@ static void choose(int line, int every)
 	message[0] = 0;
 }
 
+/* Waits for the Pi to answer (*flag changes), as long as 10 seconds */
+static BOOL wait_answer(volatile int *flag, int unset)
+{
+	int waited = 0;
+	while (*flag == unset && !stream_closed && waited < 500) {
+		Delay(1);
+		waited++;
+		handle_port();
+	}
+	return *flag != unset;
+}
+
+/* The Jellyfin server and the account to use, which the Pi saves once
+   the server accepts them; TRUE if they were changed */
+static BOOL edit_settings(void)
+{
+	struct GuiEvent ev;
+	BOOL done = FALSE, changed = FALSE;
+	char *tab;
+
+	settings_gui = gui_open("PiTV Server", settings_items,
+		sizeof(settings_items) / sizeof(settings_items[0]), NULL);
+	if (!settings_gui)
+		return FALSE;
+	settings[0] = 0;
+	if (send_msg(MSG_GET, NULL, 0)) {
+		int waited = 0;
+		while (!settings[0] && !stream_closed && waited++ < 250) {
+			Delay(1);
+			handle_port();
+		}
+	}
+	tab = strchr(settings, '\t');
+	if (tab) {
+		*tab = 0;
+		gui_set_text(settings_gui, ID_S_SERVER, settings);
+		gui_set_text(settings_gui, ID_S_USER, tab + 1);
+	}
+	gui_set_text(settings_gui, ID_S_STATUS, "The password is kept on the Pi");
+	gui_activate(settings_gui, ID_S_SERVER);
+
+	while (!done && !stream_closed) {
+		ULONG sig = Wait(gui_signal(settings_gui) | (1L << mp->mp_SigBit));
+		if (sig & (1L << mp->mp_SigBit))
+			handle_port();
+		while (gui_event(settings_gui, &ev)) {
+			if (ev.type == GUI_EV_CLOSE || (ev.type == GUI_EV_GADGET && ev.id == ID_S_CANCEL))
+				done = TRUE;
+			else if (ev.type == GUI_EV_GADGET && ev.id == ID_S_SAVE) {
+				char text[250];
+				const char *server = gui_get_text(settings_gui, ID_S_SERVER);
+				const char *user = gui_get_text(settings_gui, ID_S_USER);
+				const char *pass = gui_get_text(settings_gui, ID_S_PASS);
+				if (strlen(server) + strlen(user) + strlen(pass) + 2 >= sizeof(text))
+					continue;
+				sprintf(text, "%s\t%s\t%s", server, user, pass);
+				gui_set_text(settings_gui, ID_S_STATUS, "Trying the server...");
+				saved = -1;
+				if (send_msg(MSG_SETTINGS, text, strlen(text)) && wait_answer(&saved, -1) && saved == 1) {
+					changed = done = TRUE;
+				}
+			}
+		}
+	}
+	gui_close(settings_gui);
+	settings_gui = NULL;
+	return changed;
+}
+
 static void browse(int every)
 {
 	struct GuiEvent ev;
@@ -745,6 +851,13 @@ static void browse(int every)
 					break;
 				case ID_BACK:
 					go_back();
+					break;
+				case ID_SERVER:
+					if (!loading && edit_settings()) {
+						depth = 0;
+						path[0].line = 0;
+						load_place();
+					}
 					break;
 				case ID_FIND: {
 					const char *text = gui_get_text(gui, ID_FIND);

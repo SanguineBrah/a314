@@ -31,6 +31,10 @@
 #   'P' key                play an item
 #   'F' buffer.b           fill this buffer with the next frame
 #   'X'                    stop playing (answered with 'E')
+#   'G'                    the settings (answered with 'C')
+#   'C' server TAB user TAB password
+#                         new settings: they are tried, and saved if the
+#                         server accepts them (answered with 'K')
 # Pi -> Amiga:
 #   'I' kind key.w name    an entry of a list; kind 'F' (a folder) or 'V'
 #   'D' count.w            the end of a list
@@ -38,6 +42,9 @@
 #   'N'                    no frame this time
 #   'E'                    playing has ended (nothing more will be written)
 #   'T' text               a message for the user
+#   'C' server TAB user    the settings (not the password)
+#   'K' ok.b               the new settings were saved (1) or not (0),
+#                         after a 'T' that says why
 
 import collections
 import errno
@@ -79,6 +86,15 @@ SKIP_LIBRARIES = ('music', 'books', 'photos', 'livetv', 'playlists')
 
 PITVHAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pitvham')
 VERSION = '0.2'
+
+
+def save_config(config):
+    """Writes the settings over the file (which install-pi.sh makes, for
+    the A314 user to write, and nobody else to read)"""
+    with open(CONFIG_FILE, 'r+') as f:
+        f.seek(0)
+        f.write(json.dumps(config, indent=2) + '\n')
+        f.truncate()
 
 
 def load_config():
@@ -123,6 +139,7 @@ class Jellyfin(object):
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 self.token = None
+                raise Failed('The Jellyfin server did not accept the user name or password')
             raise Failed('The Jellyfin server said: %d %s' % (e.code, e.reason))
         except (OSError, ValueError) as e:
             raise Failed('Cannot reach the Jellyfin server (%s)' % e)
@@ -299,6 +316,37 @@ class Session(object):
             self.send(b'I', kind.encode() + struct.pack('>H', self.key_for(item_id) & 0xffff) + data)
         self.send(b'D', struct.pack('>H', len(found)))
 
+    def settings(self, kind, payload):
+        if kind == b'G':
+            text = '%s\t%s' % (self.config.get('server', ''), self.config.get('user', ''))
+            self.send(b'C', latin1(text).encode('latin-1')[:250])
+            return
+        parts = payload.decode('latin-1').split('\t')
+        if len(parts) != 3:
+            return
+        server, user, password = (p.strip() for p in parts)
+        if server and '://' not in server:
+            server = 'http://' + server
+        if server.count(':') < 2:
+            server += ':8096'            # Jellyfin's port
+        config = dict(self.config, server=server, user=user)
+        if password or not self.config.get('password'):
+            config['password'] = password
+        try:
+            Jellyfin(config).sign_in()
+            save_config(config)
+        except Failed as e:
+            self.tell(str(e))
+            self.send(b'K', b'\0')
+            return
+        except OSError as e:
+            self.tell('The settings could not be saved (%s)' % e.strerror)
+            self.send(b'K', b'\0')
+            return
+        self.config, self.jellyfin, self.keys = config, None, []
+        self.tell('Signed in to %s as %s' % (server, user))
+        self.send(b'K', b'\1')
+
     def browse(self, kind, payload):
         if len(self.keys) > 30000:
             self.keys = []                  # keys are 16 bits; start again
@@ -366,6 +414,8 @@ class Session(object):
                 self.service.reset(self)
         elif kind in (b'L', b'Q'):
             self.browse(kind, payload)
+        elif kind in (b'G', b'C'):
+            self.settings(kind, payload)
         elif kind == b'P':
             self.play(payload.decode('latin-1'))
         elif kind == b'X':

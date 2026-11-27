@@ -39,6 +39,13 @@ install_common() {
 	[ -f /etc/opt/a314/a314fs.conf ] || modinstall a314fs/a314fs.conf /etc/opt/a314
 	[ -f /etc/opt/a314/disk.conf ] || modinstall disk/disk.conf /etc/opt/a314
 	[ -f /etc/opt/a314/scsi.conf ] || modinstall scsi/scsi.conf /etc/opt/a314
+	# pitv's settings, which PiTV saves (the Jellyfin password): for the
+	# A314 user only
+	if [ ! -f /etc/opt/a314/pitv.conf ]; then
+		echo '{}' > /etc/opt/a314/pitv.conf
+		chown ${A314_USER}:${A314_GROUP} /etc/opt/a314/pitv.conf
+		chmod 600 /etc/opt/a314/pitv.conf
+	fi
 
 	# Add shared directory for a314fs
 	sudo -u $A314_USER mkdir -p ${A314_HOME}/a314shared
