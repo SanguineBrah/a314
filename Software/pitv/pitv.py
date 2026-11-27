@@ -20,17 +20,23 @@
 #   {"server": "http://192.168.1.2:8096", "user": "amiga", "password": "..."}
 #
 # Messages are framed: a type byte, a length byte, then that many bytes.
+# Items are named by keys, "#<n>", which the service gives out as it lists
+# them (a Jellyfin item id works too).
 # Amiga -> Pi:
+#   'L' [key]              list the libraries, or what is in a folder
+#   'Q' text               find films, series and episodes
 #   'H' version width.w height.w rate.w buffer0.l buffer1.l
-#                         PiTV is ready: its screen, its vertical blank rate
-#                         (50 or 60) and the addresses of its two buffers
-#   'P' item id            play an item
+#                         PiTV's screen, its vertical blank rate (50 or 60)
+#                         and the addresses of its two buffers: before 'P'
+#   'P' key                play an item
 #   'F' buffer.b           fill this buffer with the next frame
-#   'X'                    stop playing
+#   'X'                    stop playing (answered with 'E')
 # Pi -> Amiga:
+#   'I' kind key.w name    an entry of a list; kind 'F' (a folder) or 'V'
+#   'D' count.w            the end of a list
 #   'S' colours (16 words) the buffer has been filled: show it
 #   'N'                    no frame this time
-#   'E'                    the item has ended
+#   'E'                    playing has ended (nothing more will be written)
 #   'T' text               a message for the user
 
 import collections
@@ -44,6 +50,7 @@ import signal
 import struct
 import subprocess
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -65,6 +72,10 @@ CONFIG_FILE = '/etc/opt/a314/pitv.conf'
 PIAUDIO_PIPE = '/tmp/piaudio_pipe'
 PIAUDIO_RATE = 18000            # PiAudio's format: 8-bit signed stereo
 AV_DELAY = 0.25                 # seconds; PiAudio's buffering
+
+MAX_ENTRIES = 1000              # in one list; more can be found with 'Q'
+NAME_LEN = 60
+SKIP_LIBRARIES = ('music', 'books', 'photos', 'livetv', 'playlists')
 
 PITVHAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pitvham')
 VERSION = '0.2'
@@ -123,6 +134,31 @@ class Jellyfin(object):
         self.token, self.user_id = r['AccessToken'], r['User']['Id']
         logger.info('Signed in to Jellyfin as %s', self.user)
 
+    def items(self, query):
+        self.sign_in()
+        return self.request('/Users/%s/Items?%s' % (self.user_id, urllib.parse.urlencode(query)))['Items']
+
+    def children(self, parent_id):
+        """[(id, 'F' or 'V', name)]: the libraries, or what is in a folder"""
+        self.sign_in()
+        if parent_id is None:
+            views = self.request('/Users/%s/Views' % self.user_id)['Items']
+            return [(v['Id'], 'F', v['Name']) for v in views
+                    if v.get('CollectionType') not in SKIP_LIBRARIES]
+        items = self.items({'ParentId': parent_id, 'SortBy': 'SortName', 'Limit': MAX_ENTRIES,
+            'Fields': 'ProductionYear', 'EnableImages': 'false', 'EnableUserData': 'false'})
+        if items and all(i.get('IndexNumber') is not None for i in items):
+            items.sort(key=lambda i: (i.get('ParentIndexNumber') or 0, i['IndexNumber']))
+        return entries(items)
+
+    def find(self, text):
+        # Everywhere: with a library as ParentId, Jellyfin's search misses
+        # most of what is in it
+        query = {'SearchTerm': text, 'Recursive': 'true', 'Limit': 200,
+            'IncludeItemTypes': 'Movie,Series,Episode', 'Fields': 'ProductionYear',
+            'EnableImages': 'false', 'EnableUserData': 'false'}
+        return entries(self.items(query))
+
     def stream_url(self, item_id, max_width, max_height):
         self.sign_in()
         q = urllib.parse.urlencode({
@@ -132,6 +168,39 @@ class Jellyfin(object):
             'AudioBitrate': 96000, 'AudioChannels': 2, 'TranscodingMaxAudioChannels': 2,
             'api_key': self.token})
         return '%s/Videos/%s/stream.ts?%s' % (self.server, urllib.parse.quote(item_id), q)
+
+
+def entries(items):
+    out = []
+    for i in items:
+        if i.get('IsFolder'):
+            kind = 'F'
+        elif i.get('MediaType') == 'Video':
+            kind = 'V'
+        else:
+            continue
+        name = i.get('Name', '?')
+        if i.get('Type') == 'Episode' and i.get('IndexNumber') is not None:
+            name = '%d. %s' % (i['IndexNumber'], name)
+        elif i.get('Type') in ('Movie', 'Series') and i.get('ProductionYear'):
+            name = '%s (%d)' % (name, i['ProductionYear'])
+        out.append((i['Id'], kind, name))
+    return out
+
+
+def latin1(text):
+    """text in ISO-8859-1, the Amiga's character set: other letters lose
+    their accents, other characters become '?'"""
+    out = []
+    for c in text:
+        if ord(c) < 256:
+            out.append(c)
+        else:
+            base = unicodedata.normalize('NFKD', c)[0]
+            out.append(base if ord(base) < 256 else {'\u2018': "'", '\u2019': "'",
+                '\u201c': '"', '\u201d': '"', '\u2013': '-', '\u2014': '-',
+                '\u2026': '...'}.get(c, '?'))
+    return ''.join(out)
 
 
 def piaudio_listening():
@@ -191,6 +260,8 @@ class Session(object):
         self.writing = False
         self.shown = 0
         self.config = load_config()
+        self.jellyfin = None
+        self.keys = []                      # Jellyfin ids; key n is keys[n - 1]
         self.delay = 0.0
         self.ending = False         # the item has ended: send 'E' when no write is under way
 
@@ -199,6 +270,47 @@ class Session(object):
 
     def tell(self, text):
         self.send(b'T', text.encode('latin-1', 'replace')[:250])
+
+    def server(self):
+        if not self.jellyfin:
+            self.jellyfin = Jellyfin(self.config)
+        return self.jellyfin
+
+    def item_id(self, ref):
+        """The Jellyfin id for '#<key>' (or an id itself); None for ''"""
+        ref = ref.strip()
+        if not ref:
+            return None
+        if ref.startswith('#'):
+            try:
+                return self.keys[int(ref[1:]) - 1]
+            except (ValueError, IndexError):
+                raise Failed('PiTV asked for an item the service does not know')
+        return ref
+
+    def key_for(self, item_id):
+        self.keys.append(item_id)
+        return len(self.keys)
+
+    def send_list(self, found):
+        found = found[:MAX_ENTRIES]
+        for item_id, kind, name in found:
+            data = latin1(name)[:NAME_LEN].encode('latin-1', 'replace')
+            self.send(b'I', kind.encode() + struct.pack('>H', self.key_for(item_id) & 0xffff) + data)
+        self.send(b'D', struct.pack('>H', len(found)))
+
+    def browse(self, kind, payload):
+        if len(self.keys) > 30000:
+            self.keys = []                  # keys are 16 bits; start again
+        try:
+            text = payload.decode('latin-1')
+            if kind == b'L':
+                self.send_list(self.server().children(self.item_id(text)))
+            else:
+                self.send_list(self.server().find(text.strip()))
+        except Failed as e:
+            self.tell(str(e))
+            self.send(b'D', struct.pack('>H', 0))
 
     def hello(self, data):
         if len(data) < 15:
@@ -214,10 +326,14 @@ class Session(object):
         logger.info('PiTV connected: %dx%d HAM6, %d Hz', WIDTH, height, rate)
         return True
 
-    def play(self, item_id):
+    def play(self, ref):
         self.stop()
+        if self.buffers is None:
+            self.tell('PiTV did not say where the frames go')
+            self.end_item()
+            return
         try:
-            url = Jellyfin(self.config).stream_url(item_id, 480, 360)
+            url = self.server().stream_url(self.item_id(ref), 480, 360)
         except Failed as e:
             self.tell(str(e))
             self.end_item()
@@ -245,15 +361,17 @@ class Session(object):
             self.message(kind, payload)
 
     def message(self, kind, payload):
-        if self.buffers is None:
-            if kind != b'H' or not self.hello(payload):
+        if kind == b'H':
+            if self.player or self.writing or not self.hello(payload):
                 self.service.reset(self)
-            return
-        if kind == b'P':
-            self.play(payload.decode('latin-1').strip())
+        elif kind in (b'L', b'Q'):
+            self.browse(kind, payload)
+        elif kind == b'P':
+            self.play(payload.decode('latin-1'))
         elif kind == b'X':
             self.stop()
-        elif kind == b'F' and payload[:1] in (b'\0', b'\1'):
+            self.end_item()
+        elif kind == b'F' and payload[:1] in (b'\0', b'\1') and self.buffers:
             self.wanted = payload[0]
             self.serve()
 
