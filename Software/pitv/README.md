@@ -46,15 +46,35 @@ them, and the password stays on the Pi. Tick "Play the next episode of
 a series" for the next episode to play when one ends (it is off at
 first).
 
-The window lists the server's libraries. Click a folder (a series, a
-season) to open it, and Back to go up; type in Find and press Return to
-search the films, series and episodes. Click a film or an episode, then
-click it again (or Play) to play it. From Workbench 2.0 on, the cursor
-keys move through the list, Return opens or plays, and the left cursor
-key goes back.
+The window starts at Home: Continue Watching (what was stopped part way
+through), Next Up (the next episode of each series being watched),
+Recently Added, then the server's libraries. A film and TV library
+starts with Genres. Click to choose an entry, and double-click to open a
+folder (a series, a season) or a film or episode; Back goes up. Beside
+each entry is what has been watched: [seen], [42%] for part of it, or
+(3 unseen) for a series or season.
+
+Search finds films, series and episodes anywhere on the server: type in
+it and press Return. Sort lists by name, by year or by date added (the
+newest first), and Unseen lists only what hasn't been watched. A list
+shows at most 1000 entries, and says when there are more.
+
+The keys: the cursor keys move through the list (right opens, left goes
+back), a letter or digit jumps to the next entry starting with it ("The
+Apartment" is under A), Return opens or plays, Backspace goes back and /
+goes to Search.
+
+Opening a film or episode shows what it is (the year, length, rating,
+genres and the story) and how to play it: from where it was stopped, or
+from the start, with which sound (when there is more than one) and
+subtitles (drawn into the picture by the server). Return plays it (from
+where it was stopped, if it was). The next episode of a series is
+played with the same languages. PiTV tells the server what has been
+watched, so that the server's other players (and PiTV) know where to go
+on from.
 
 While playing, moving the mouse or pressing a key brings up a bar at the
-bottom of the picture: the time, a bar to click to jump to any point,
+bottom of the picture: the title, the time, a bar to click to jump to any point,
 and buttons to jump back or on (10 seconds or a minute), to pause and to
 stop. With an episode of a series, |< and >| play the episode before
 and the next one. The bar and the pointer hide again after 3 seconds
@@ -72,6 +92,9 @@ blanks, as NTSC television does. Other frame rates are shown as evenly
 as the vertical blanks allow.
 
 From a shell, `PiTV PLAY <item id>` plays a Jellyfin item at once.
+
+If the pitv service on the Pi stops (it is updated, or a314d restarts),
+PiTV connects again by itself and goes back to Home.
 
 The Jellyfin password is sent from the Amiga to the Pi in the clear and
 is shown while it is typed; on the Pi it is kept in
