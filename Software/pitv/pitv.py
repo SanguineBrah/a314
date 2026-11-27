@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import select
+import signal
 import struct
 import subprocess
 import time
@@ -156,7 +157,9 @@ class Player(object):
         vf = ("fps=%d,scale='if(gt(dar,4/3),%d,trunc(%d*dar*3/4/2)*2)':"
               "'if(gt(dar,4/3),trunc(%d*4/3/dar/2)*2,%d)',"
               "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black") % (FPS, WIDTH, h, h, h, WIDTH, h)
-        cmd = ['ffmpeg', '-nostdin', '-loglevel', 'error']
+        # -y: PiAudio's pipe exists, and ffmpeg won't write to an existing
+        # file without it
+        cmd = ['ffmpeg', '-nostdin', '-y', '-loglevel', 'error']
         if not with_sound:
             cmd += ['-re']
         cmd += ['-i', url, '-map', '0:v:0', '-vf', vf, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']
@@ -219,6 +222,8 @@ class Session(object):
             self.tell(str(e))
             self.end_item()
             return
+        self.played = False
+        self.last_due = 0
         sound = piaudio_listening()
         self.delay = float(self.config.get('av_delay', AV_DELAY)) if sound else 0.0
         self.player = Player(url, self.height, sound)
@@ -258,14 +263,28 @@ class Session(object):
         except BlockingIOError:
             return
         if not chunk:
-            logger.info('The item has ended')
+            if self.played:
+                logger.info('The item has ended')
+            else:
+                logger.warning('Nothing came from ffmpeg for the item')
+                self.tell('This item could not be played')
             self.stop()
             self.end_item()
             return
         self.inbuf += chunk
+        self.played = True
         now = time.monotonic()
         while len(self.inbuf) >= self.frame_size:
-            self.frames.append((now + self.delay, self.inbuf[:self.frame_size]))
+            # Frames come in bursts (ffmpeg writes while PiAudio's pipe has
+            # room): each is shown a frame's time after the one before, but
+            # never long after it came, so the picture follows the sound
+            due = now + self.delay
+            if self.last_due and due < self.last_due + 1 / FPS:
+                due = self.last_due + 1 / FPS
+                if due > now + self.delay + 0.3:
+                    due = now + self.delay
+            self.last_due = due
+            self.frames.append((due, self.inbuf[:self.frame_size]))
             if len(self.frames) > 2 * FPS:          # the Amiga isn't asking
                 self.frames.popleft()
             self.inbuf = self.inbuf[self.frame_size:]
@@ -357,7 +376,14 @@ class Service(object):
             elif ptype == a.MSG_RESET:
                 self.end(s)
 
+    def stop_all(self, signum=None, frame=None):
+        # a314d stops services with SIGTERM: ffmpeg and pitvham go too
+        for s in list(self.sessions.values()):
+            s.stop()
+        raise SystemExit(0)
+
     def run(self):
+        signal.signal(signal.SIGTERM, self.stop_all)
         logger.info('pitv service is running')
         while True:
             players = [s for s in self.sessions.values() if s.player]
