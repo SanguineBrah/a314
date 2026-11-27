@@ -27,6 +27,8 @@ install_common() {
 	install hid/hid.py /opt/a314
 	install remote-mouse/remote-mouse.py /opt/a314
 	install videoplayer/videoplayer.py /opt/a314
+	install pitv/pitv.py /opt/a314
+	cc -O2 -o /opt/a314/pitvham pitv/pitvham.c -lm
 	install pistats/pistats.py /opt/a314
 	install a314sh/a314shd.py /opt/a314
 	install a314sh/a314sh.py /usr/local/bin/a314sh

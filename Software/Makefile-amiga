@@ -61,6 +61,10 @@ ${BIN}/C/RemoteWB: a314device/a314.h a314device/proto_a314.h remotewb/remotewb.c
 ${BIN}/C/VideoPlayer: a314device/a314.h a314device/proto_a314.h videoplayer/videoplayer.c videoplayer/vblank_server.asm
 	${VC} videoplayer/videoplayer.c videoplayer/vblank_server.asm -lamiga -o ${BIN}/C/VideoPlayer
 
+all: ${BIN}/C/PiTV
+${BIN}/C/PiTV: a314device/a314.h a314device/proto_a314.h pitv/pitv.c videoplayer/vblank_server.asm
+	${VC} pitv/pitv.c videoplayer/vblank_server.asm -lamiga -o ${BIN}/C/PiTV
+
 ${BIN}/C/DiagA314td: diag/diag.c
 	${VC} diag/diag.c -o ${BIN}/C/DiagA314td
 
