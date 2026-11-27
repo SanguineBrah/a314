@@ -333,9 +333,11 @@ class Player(object):
         rate = 'fps=%d/%d' % (self.fps.numerator, self.fps.denominator)
         if self.speed != 1.0:
             rate = 'setpts=PTS/%.6f,' % self.speed + rate
+        # Wider than 4:3: the full width, bars above and below; narrower:
+        # the full height, bars at the sides (4:3 fills the screen)
         vf = (rate + ",scale='if(gt(dar,4/3),%d,trunc(%d*dar*3/4/2)*2)':"
               "'if(gt(dar,4/3),trunc(%d*4/3/dar/2)*2,%d)',"
-              "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black") % (WIDTH, h, h, h, WIDTH, h)
+              "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black") % (WIDTH, WIDTH, h, h, WIDTH, h)
         # -y: PiAudio's pipe exists, and ffmpeg won't write to an existing
         # file without it
         cmd = ['ffmpeg', '-nostdin', '-y', '-loglevel', 'error']
