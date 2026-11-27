@@ -8,8 +8,9 @@
  * Needs the trapdoor version of A314 with its memory as chip memory, as
  * VideoPlayer does. Esc (or Ctrl-C) quits.
  *
- *   PiTV [EVERY <n>]   a new frame every n vertical blanks (default 4:
- *                      12.5 frames a second on PAL, 15 on NTSC)
+ *   PiTV PLAY <item> [EVERY <n>]
+ *       plays a Jellyfin item (its id), showing a new frame every n
+ *       vertical blanks (default 2: 25 frames a second on PAL)
  */
 
 #include <exec/types.h>
@@ -26,6 +27,7 @@
 #include <proto/exec.h>
 #include <proto/graphics.h>
 #include <proto/intuition.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,15 +41,18 @@
 #define COLOURS 16
 #define KEY_ESC 0x45
 
+/* Messages are a type byte, a length byte and that many bytes */
 /* Amiga -> Pi */
 #define MSG_HELLO 'H'   /* version, width, height, vblank rate, 2 buffer addresses */
-#define MSG_FRAME 'F'   /* buffer, vblank count: fill that buffer */
+#define MSG_PLAY 'P'    /* item id */
+#define MSG_FRAME 'F'   /* buffer: fill that buffer */
 /* Pi -> Amiga */
 #define MSG_SHOW 'S'    /* 16 colours: the buffer is filled */
 #define MSG_NONE 'N'    /* nothing to show this time */
+#define MSG_END 'E'     /* the item has ended */
 #define MSG_TEXT 'T'    /* a message for the user (e.g. an error) */
 
-#define PROTOCOL_VERSION 1
+#define PROTOCOL_VERSION 2
 
 struct VBlankData {
 	struct Task *task;
@@ -63,8 +68,10 @@ struct Library *A314Base;
 static struct MsgPort *mp;
 static struct A314_IORequest *cmsg, *rmsg, *wmsg;
 static ULONG socket;
-static UBYTE arbuf[256], awbuf[64];
-static BOOL pending_read, pending_write, stream_closed, waiting_frame;
+static UBYTE arbuf[256], awbuf[256];
+static BOOL pending_read, pending_write, stream_closed, waiting_frame, ended;
+static UBYTE inbuf[512];        /* the stream from the Pi, until whole messages are in */
+static int inlen;
 
 static struct Screen *screen;
 static struct Window *window;
@@ -76,6 +83,20 @@ static struct VBlankData vblank_data;
 static struct Interrupt vblank_interrupt;
 static ULONG vblanks;
 static ULONG frames_shown;
+
+/* Messages go to the program's output (Output()), which is what a
+   redirection such as "Run >log PiTV" gives */
+static void say(const char *fmt, ...)
+{
+	char text[300];
+	va_list ap;
+	BPTR out = Output();
+	va_start(ap, fmt);
+	vsprintf(text, fmt, ap);
+	va_end(ap);
+	if (out)
+		Write(out, text, strlen(text));
+}
 
 static void start_cmd(struct A314_IORequest *ior, UWORD command, UBYTE *buffer, int length)
 {
@@ -110,9 +131,9 @@ static void put_long(UBYTE *p, ULONG v)
 static void request_frame(void)
 {
 	awbuf[0] = MSG_FRAME;
-	awbuf[1] = back;
-	put_long(&awbuf[2], vblanks);
-	start_cmd(wmsg, A314_WRITE, awbuf, 6);
+	awbuf[1] = 1;
+	awbuf[2] = back;
+	start_cmd(wmsg, A314_WRITE, awbuf, 3);
 	pending_write = TRUE;
 	waiting_frame = TRUE;
 }
@@ -133,28 +154,55 @@ static void show(UBYTE *colours)
 	frames_shown++;
 }
 
+static void handle_message(UBYTE kind, UBYTE *payload, int length)
+{
+	switch (kind) {
+	case MSG_SHOW:
+		if (length >= 2 * COLOURS)
+			show(payload);
+		waiting_frame = FALSE;
+		break;
+	case MSG_NONE:
+		waiting_frame = FALSE;
+		break;
+	case MSG_END:
+		/* The Pi sends this only when it isn't writing a frame: it
+		   answers any request, and nothing more will be written */
+		ended = TRUE;
+		waiting_frame = FALSE;
+		break;
+	case MSG_TEXT:
+		{
+		char text[256];
+		memcpy(text, payload, length);
+		text[length] = 0;
+		say("%s\n", text);
+	}
+		break;
+	}
+}
+
 static void handle_read(void)
 {
+	int length, used = 0;
+
 	pending_read = FALSE;
 	if (rmsg->a314_Request.io_Error != A314_READ_OK) {
 		stream_closed = TRUE;
 		waiting_frame = FALSE;
 		return;
 	}
-	switch (arbuf[0]) {
-	case MSG_SHOW:
-		if (rmsg->a314_Length >= 1 + 2 * COLOURS)
-			show(&arbuf[1]);
-		waiting_frame = FALSE;
-		break;
-	case MSG_NONE:
-		waiting_frame = FALSE;
-		break;
-	case MSG_TEXT:
-		arbuf[rmsg->a314_Length < sizeof(arbuf) ? rmsg->a314_Length : sizeof(arbuf) - 1] = 0;
-		printf("%s\n", (char *)&arbuf[1]);
-		break;
+	length = rmsg->a314_Length;
+	if (inlen + length > sizeof(inbuf))
+		inlen = 0;      /* can't happen: messages are at most 257 bytes */
+	memcpy(inbuf + inlen, arbuf, length);
+	inlen += length;
+	while (inlen - used >= 2 && inlen - used >= 2 + inbuf[used + 1]) {
+		handle_message(inbuf[used], inbuf + used + 2, inbuf[used + 1]);
+		used += 2 + inbuf[used + 1];
 	}
+	memmove(inbuf, inbuf + used, inlen - used);
+	inlen -= used;
 	start_read();
 }
 
@@ -170,7 +218,7 @@ static BOOL open_display(void)
 	for (i = 0; i < 2; i++) {
 		buffers[i] = AllocMem(plane_size * DEPTH, MEMF_A314 | MEMF_CHIP | MEMF_CLEAR);
 		if (!buffers[i]) {
-			printf("Not enough A314 chip memory (PiTV needs the trapdoor A314 as chip memory)\n");
+			say("Not enough A314 chip memory (PiTV needs the trapdoor A314 as chip memory)\n");
 			return FALSE;
 		}
 	}
@@ -191,7 +239,7 @@ static BOOL open_display(void)
 	ns.CustomBitMap = &bm;
 	screen = OpenScreen(&ns);
 	if (!screen) {
-		printf("Unable to open the screen\n");
+		say("Unable to open the screen\n");
 		return FALSE;
 	}
 
@@ -207,7 +255,7 @@ static BOOL open_display(void)
 	nw.Type = CUSTOMSCREEN;
 	window = OpenWindow(&nw);
 	if (!window) {
-		printf("Unable to open the window\n");
+		say("Unable to open the window\n");
 		return FALSE;
 	}
 	return TRUE;
@@ -215,14 +263,22 @@ static BOOL open_display(void)
 
 int main(int argc, char **argv)
 {
-	int every = 4, rc = 0, i;
+	int every = 2, rc = 0, i;
+	char *item = NULL;
 	BOOL quit = FALSE, connected = FALSE, vblank_added = FALSE;
 	BYTE vblank_bit = -1;
-	ULONG next_at = 0, started_at = 0;
+	ULONG next_at = 0, started_at = 0, rate;
 
-	for (i = 1; i < argc - 1; i++)
+	for (i = 1; i < argc - 1; i++) {
 		if (!strcmp(argv[i], "EVERY") || !strcmp(argv[i], "every"))
 			every = atoi(argv[i + 1]);
+		if (!strcmp(argv[i], "PLAY") || !strcmp(argv[i], "play"))
+			item = argv[i + 1];
+	}
+	if (!item || strlen(item) > 200) {
+		say("Usage: PiTV PLAY <item> [EVERY <n>]\n");
+		return 10;
+	}
 	if (every < 1)
 		every = 1;
 
@@ -233,7 +289,7 @@ int main(int argc, char **argv)
 	if (!IntuitionBase || !GfxBase || !mp || !cmsg)
 		return 20;
 	if (OpenDevice(A314_NAME, 0, (struct IORequest *)cmsg, 0) != 0) {
-		printf("Unable to open a314.device\n");
+		say("Unable to open a314.device\n");
 		rc = 20;
 		goto out_port;
 	}
@@ -250,7 +306,7 @@ int main(int argc, char **argv)
 	socket = (ULONG)FindTask(NULL);
 	cmsg->a314_Request.io_Command = A314_CONNECT;
 	if (do_cmd(cmsg, A314_CONNECT, (UBYTE *)SERVICE_NAME, strlen(SERVICE_NAME)) != A314_CONNECT_OK) {
-		printf("Unable to connect to the pitv service on the Pi\n");
+		say("Unable to connect to the pitv service on the Pi\n");
 		rc = 20;
 		goto out_device;
 	}
@@ -262,19 +318,30 @@ int main(int argc, char **argv)
 	}
 
 	awbuf[0] = MSG_HELLO;
-	awbuf[1] = PROTOCOL_VERSION;
-	awbuf[2] = WIDTH >> 8;
-	awbuf[3] = WIDTH & 255;
-	awbuf[4] = height >> 8;
-	awbuf[5] = height & 255;
-	awbuf[6] = 0;
-	awbuf[7] = (GfxBase->DisplayFlags & PAL) ? 50 : 60;
-	put_long(&awbuf[8], TranslateAddressA314(buffers[0]));
-	put_long(&awbuf[12], TranslateAddressA314(buffers[1]));
-	if (do_cmd(wmsg, A314_WRITE, awbuf, 16) != A314_WRITE_OK) {
+	awbuf[1] = 15;
+	awbuf[2] = PROTOCOL_VERSION;
+	awbuf[3] = WIDTH >> 8;
+	awbuf[4] = WIDTH & 255;
+	awbuf[5] = height >> 8;
+	awbuf[6] = height & 255;
+	awbuf[7] = 0;
+	awbuf[8] = (GfxBase->DisplayFlags & PAL) ? 50 : 60;
+	put_long(&awbuf[9], TranslateAddressA314(buffers[0]));
+	put_long(&awbuf[13], TranslateAddressA314(buffers[1]));
+	if (do_cmd(wmsg, A314_WRITE, awbuf, 17) != A314_WRITE_OK) {
 		rc = 20;
 		goto out_display;
 	}
+	awbuf[0] = MSG_PLAY;
+	awbuf[1] = strlen(item);
+	memcpy(&awbuf[2], item, awbuf[1]);
+	if (do_cmd(wmsg, A314_WRITE, awbuf, 2 + awbuf[1]) != A314_WRITE_OK) {
+		say("The pitv service on the Pi ended the connection\n");
+		stream_closed = TRUE;
+		rc = 10;
+		goto out_display;
+	}
+	rate = awbuf[8];
 	back = 1;               /* buffer 0 is on show */
 	start_read();
 
@@ -293,7 +360,7 @@ int main(int argc, char **argv)
 	AddIntServer(INTB_VERTB, &vblank_interrupt);
 	vblank_added = TRUE;
 
-	while (!quit && !stream_closed) {
+	while (!quit && !stream_closed && !ended) {
 		ULONG portsig = 1L << mp->mp_SigBit, winsig = 1L << window->UserPort->mp_SigBit;
 		ULONG sig = Wait(portsig | winsig | (1L << vblank_bit) | SIGBREAKF_CTRL_C);
 		struct Message *msg;
@@ -328,10 +395,10 @@ int main(int argc, char **argv)
 	}
 
 	if (frames_shown && vblanks > started_at)
-		printf("%lu frames in %lu vertical blanks (%lu.%lu frames a second)\n",
+		say("%lu frames in %lu vertical blanks (%lu.%lu frames a second)\n",
 			frames_shown, vblanks - started_at,
-			frames_shown * awbuf[7] / (vblanks - started_at),
-			frames_shown * awbuf[7] * 10 / (vblanks - started_at) % 10);
+			frames_shown * rate / (vblanks - started_at),
+			frames_shown * rate * 10 / (vblanks - started_at) % 10);
 
 out_display:
 	if (vblank_added)
@@ -367,13 +434,12 @@ out_display:
 		CloseWindow(window);
 	if (screen)
 		CloseScreen(screen);
-	for (i = 0; i < 2; i++)
-		if (buffers[i]) {
-			if (waiting_frame && !stream_closed)
-				printf("The Pi didn't answer; leaving its buffers allocated to be safe\n");
-			else
+	if (waiting_frame && !stream_closed)
+		say("The Pi didn't answer; leaving its buffers allocated to be safe\n");
+	else
+		for (i = 0; i < 2; i++)
+			if (buffers[i])
 				FreeMem(buffers[i], plane_size * DEPTH);
-		}
 out_device:
 	if (wmsg)
 		DeleteExtIO((struct IORequest *)wmsg);

@@ -1,31 +1,50 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 
-# pitv service: video for PiTV on the Amiga, as HAM6 frames written
-# straight into PiTV's two bitplane buffers in A314 chip memory.
+# pitv service: plays films and TV from a Jellyfin server on the Amiga, in
+# HAM6, with the sound through PiAudio.
 #
-# The frames come from pitvham, which turns RGB frames into HAM6 (16
-# colours chosen for each frame). For now the source is pitvham's own test
-# pattern; a DVB-T tuner (an RTL2832U stick) is to follow.
+# The Jellyfin server transcodes the item to a small H.264 stream; ffmpeg
+# on the Pi decodes it, scales the picture to the Amiga's screen (25
+# frames a second) and the sound to PiAudio's format. pitvham turns each
+# frame into HAM6, and the service writes it straight into one of PiTV's
+# two bitplane buffers in A314 chip memory.
 #
+# Picture and sound stay together because the sound sets the pace: ffmpeg
+# writes it into PiAudio's pipe, which empties only as fast as the Amiga
+# plays it, so the frames come out at the same pace and are shown after
+# PiAudio's buffering delay (av_delay). Without PiAudio, the picture runs
+# in real time on its own.
+#
+# Settings: /etc/opt/a314/pitv.conf (JSON), e.g.
+#   {"server": "http://192.168.1.2:8096", "user": "amiga", "password": "..."}
+#
+# Messages are framed: a type byte, a length byte, then that many bytes.
 # Amiga -> Pi:
 #   'H' version width.w height.w rate.w buffer0.l buffer1.l
 #                         PiTV is ready: its screen, its vertical blank rate
 #                         (50 or 60) and the addresses of its two buffers
-#   'F' buffer.b vblank.l  fill this buffer with the next frame
+#   'P' item id            play an item
+#   'F' buffer.b           fill this buffer with the next frame
+#   'X'                    stop playing
 # Pi -> Amiga:
 #   'S' colours (16 words) the buffer has been filled: show it
-#   'N'                   no frame this time
-#   'T' text              a message for the user
+#   'N'                    no frame this time
+#   'E'                    the item has ended
+#   'T' text               a message for the user
 
+import collections
+import errno
 import fcntl
+import json
 import logging
 import os
 import select
 import struct
 import subprocess
-import sys
 import time
+import urllib.parse
+import urllib.request
 
 from a314d import A314d
 
@@ -34,13 +53,127 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 SERVICE_NAME = 'pitv'
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 WIDTH = 320
 HEIGHTS = (200, 256)
 DEPTH = 6
 COLOURS = 16
+FPS = 25
+
+CONFIG_FILE = '/etc/opt/a314/pitv.conf'
+PIAUDIO_PIPE = '/tmp/piaudio_pipe'
+PIAUDIO_RATE = 18000            # PiAudio's format: 8-bit signed stereo
+AV_DELAY = 0.25                 # seconds; PiAudio's buffering
 
 PITVHAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pitvham')
+VERSION = '0.2'
+
+
+def load_config():
+    try:
+        with open(CONFIG_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        logger.warning('Cannot read %s: %s', CONFIG_FILE, e)
+        return {}
+
+
+class Failed(Exception):
+    pass
+
+
+class Jellyfin(object):
+    """The few parts of Jellyfin's HTTP API that PiTV needs"""
+
+    def __init__(self, config):
+        self.server = config.get('server', '').rstrip('/')
+        self.user = config.get('user', '')
+        self.password = config.get('password', '')
+        self.token = self.user_id = None
+        if not self.server or not self.user:
+            raise Failed('No Jellyfin server set up (see %s on the Pi)' % CONFIG_FILE)
+
+    def auth_header(self):
+        h = 'MediaBrowser Client="PiTV", Device="Amiga", DeviceId="pitv-%s", Version="%s"' % (
+            os.uname().nodename, VERSION)
+        if self.token:
+            h += ', Token="%s"' % self.token
+        return h
+
+    def request(self, path, body=None):
+        req = urllib.request.Request(self.server + path, headers={'Authorization': self.auth_header()})
+        if body is not None:
+            req.data = json.dumps(body).encode()
+            req.add_header('Content-Type', 'application/json')
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                self.token = None
+            raise Failed('The Jellyfin server said: %d %s' % (e.code, e.reason))
+        except (OSError, ValueError) as e:
+            raise Failed('Cannot reach the Jellyfin server (%s)' % e)
+
+    def sign_in(self):
+        if self.token:
+            return
+        r = self.request('/Users/AuthenticateByName', {'Username': self.user, 'Pw': self.password})
+        self.token, self.user_id = r['AccessToken'], r['User']['Id']
+        logger.info('Signed in to Jellyfin as %s', self.user)
+
+    def stream_url(self, item_id, max_width, max_height):
+        self.sign_in()
+        q = urllib.parse.urlencode({
+            'Static': 'false', 'MediaSourceId': item_id,
+            'VideoCodec': 'h264', 'AudioCodec': 'aac',
+            'MaxWidth': max_width, 'MaxHeight': max_height, 'VideoBitrate': 700000,
+            'AudioBitrate': 96000, 'AudioChannels': 2, 'TranscodingMaxAudioChannels': 2,
+            'api_key': self.token})
+        return '%s/Videos/%s/stream.ts?%s' % (self.server, urllib.parse.quote(item_id), q)
+
+
+def piaudio_listening():
+    """Whether PiAudio is reading its pipe (it is when PiAudio runs on the
+    Amiga). Opening a pipe for writing without blocking fails when nothing
+    reads it."""
+    try:
+        fd = os.open(PIAUDIO_PIPE, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+class Player(object):
+    """ffmpeg and pitvham for one item: HAM6 frames come out of
+    pitvham's stdout"""
+
+    def __init__(self, url, height, with_sound):
+        # The Amiga's lores pixels aren't square: the screen is 4:3. Scale
+        # to fit it, keeping the picture's shape, and letterbox.
+        h = height
+        vf = ("fps=%d,scale='if(gt(dar,4/3),%d,trunc(%d*dar*3/4/2)*2)':"
+              "'if(gt(dar,4/3),trunc(%d*4/3/dar/2)*2,%d)',"
+              "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black") % (FPS, WIDTH, h, h, h, WIDTH, h)
+        cmd = ['ffmpeg', '-nostdin', '-loglevel', 'error']
+        if not with_sound:
+            cmd += ['-re']
+        cmd += ['-i', url, '-map', '0:v:0', '-vf', vf, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']
+        if with_sound:
+            cmd += ['-map', '0:a:0?', '-ac', '2', '-ar', str(PIAUDIO_RATE), '-f', 's8', PIAUDIO_PIPE]
+        self.ffmpeg = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        self.ham = subprocess.Popen([PITVHAM, str(WIDTH), str(height)], stdin=self.ffmpeg.stdout,
+            stdout=subprocess.PIPE)
+        self.ffmpeg.stdout.close()
+        fl = fcntl.fcntl(self.ham.stdout, fcntl.F_GETFL)
+        fcntl.fcntl(self.ham.stdout, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+
+    def stop(self):
+        for p in (self.ffmpeg, self.ham):
+            if p.poll() is None:
+                p.kill()
+            p.wait()
 
 
 class Session(object):
@@ -48,84 +181,139 @@ class Session(object):
         self.service = service
         self.stream_id = stream_id
         self.buffers = None
-        self.helper = None
+        self.player = None
         self.inbuf = b''
-        self.latest = None          # the newest whole frame from pitvham
-        self.wanted = None          # the buffer PiTV asked to have filled
+        self.frames = collections.deque()   # (when it may be shown, HAM frame)
+        self.wanted = None                  # the buffer PiTV asked to have filled
         self.writing = False
-        self.frames = 0
+        self.shown = 0
+        self.config = load_config()
+        self.delay = 0.0
+        self.ending = False         # the item has ended: send 'E' when no write is under way
 
-    def send(self, data):
-        self.service.a314d.send_data(self.stream_id, data)
+    def send(self, kind, payload=b''):
+        self.service.a314d.send_data(self.stream_id, kind + bytes([len(payload)]) + payload)
+
+    def tell(self, text):
+        self.send(b'T', text.encode('latin-1', 'replace')[:250])
 
     def hello(self, data):
-        if len(data) < 16:
+        if len(data) < 15:
             return False
-        version, width, height, rate, b0, b1 = struct.unpack('>BHHHII', data[1:16])
+        version, width, height, rate, b0, b1 = struct.unpack('>BHHHII', data[:15])
         if version != PROTOCOL_VERSION or width != WIDTH or height not in HEIGHTS:
             logger.warning('PiTV asked for an unknown format: version %d, %dx%d', version, width, height)
-            self.send(b'TPiTV and the pitv service on the Pi are different versions')
+            self.tell('PiTV and the pitv service on the Pi are different versions')
             return False
-        self.width, self.height, self.rate = width, height, rate
-        self.frame_size = COLOURS * 2 + width * height // 8 * DEPTH
+        self.height, self.rate = height, rate
+        self.frame_size = COLOURS * 2 + WIDTH * height // 8 * DEPTH
         self.buffers = (b0, b1)
-        self.helper = subprocess.Popen([PITVHAM, str(width), str(height), '--test'],
-            stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
-        fl = fcntl.fcntl(self.helper.stdout, fcntl.F_GETFL)
-        fcntl.fcntl(self.helper.stdout, fcntl.F_SETFL, fl | os.O_NONBLOCK)
-        logger.info('PiTV connected: %dx%d HAM6, %d Hz', width, height, rate)
+        logger.info('PiTV connected: %dx%d HAM6, %d Hz', WIDTH, height, rate)
         return True
 
-    def process_msg_data(self, data):
-        if not data:
+    def play(self, item_id):
+        self.stop()
+        try:
+            url = Jellyfin(self.config).stream_url(item_id, 480, 360)
+        except Failed as e:
+            self.tell(str(e))
+            self.end_item()
             return
+        sound = piaudio_listening()
+        self.delay = float(self.config.get('av_delay', AV_DELAY)) if sound else 0.0
+        self.player = Player(url, self.height, sound)
+        logger.info('Playing %s, %s', item_id, 'with sound' if sound else 'without sound (PiAudio not running)')
+        if not sound:
+            self.tell('No sound: start PiAudio on the Amiga for it')
+
+    def stop(self):
+        if self.player:
+            self.player.stop()
+            self.player = None
+        self.inbuf = b''
+        self.frames.clear()
+
+    def process_msg_data(self, data):
+        while len(data) >= 2:
+            kind, length = data[:1], data[1]
+            payload, data = data[2:2 + length], data[2 + length:]
+            self.message(kind, payload)
+
+    def message(self, kind, payload):
         if self.buffers is None:
-            if data[:1] != b'H' or not self.hello(data):
+            if kind != b'H' or not self.hello(payload):
                 self.service.reset(self)
             return
-        if data[:1] == b'F' and len(data) >= 2 and data[1] in (0, 1):
-            self.wanted = data[1]
+        if kind == b'P':
+            self.play(payload.decode('latin-1').strip())
+        elif kind == b'X':
+            self.stop()
+        elif kind == b'F' and payload[:1] in (b'\0', b'\1'):
+            self.wanted = payload[0]
             self.serve()
 
-    def read_helper(self):
-        """Keeps the newest whole frame (older ones are dropped: PiTV shows
-        what is current)"""
+    def read_frames(self):
         try:
-            chunk = os.read(self.helper.stdout.fileno(), 1 << 20)
+            chunk = os.read(self.player.ham.stdout.fileno(), 1 << 20)
         except BlockingIOError:
             return
         if not chunk:
-            logger.warning('pitvham ended')
-            self.send(b'TThe video source has ended')
-            self.service.reset(self)
+            logger.info('The item has ended')
+            self.stop()
+            self.end_item()
             return
         self.inbuf += chunk
+        now = time.monotonic()
         while len(self.inbuf) >= self.frame_size:
-            self.latest = self.inbuf[:self.frame_size]
+            self.frames.append((now + self.delay, self.inbuf[:self.frame_size]))
+            if len(self.frames) > 2 * FPS:          # the Amiga isn't asking
+                self.frames.popleft()
             self.inbuf = self.inbuf[self.frame_size:]
         self.serve()
 
     def serve(self):
-        if self.wanted is None or self.latest is None or self.writing:
+        if self.wanted is None or self.writing:
             return
-        frame, self.latest = self.latest, None
+        now = time.monotonic()
+        frame = None
+        while self.frames and self.frames[0][0] <= now:
+            frame = self.frames.popleft()[1]     # older ones are left out
+        if frame is None:
+            if not self.player:
+                self.wanted = None
+                self.send(b'N')
+            return
         self.colours = frame[:COLOURS * 2]
         # Only ever the buffer PiTV named, and only as much as it allocated
         self.service.write_mem(self, self.buffers[self.wanted], frame[COLOURS * 2:])
         self.writing = True
 
+    def end_item(self):
+        # Never while a frame is being written: PiTV frees its buffers when
+        # it hears of the end
+        if self.writing:
+            self.ending = True
+        else:
+            self.wanted = None
+            self.send(b'E')
+
     def written(self):
         self.writing = False
         self.wanted = None
-        self.frames += 1
-        self.send(b'S' + self.colours)
+        self.shown += 1
+        self.send(b'S', self.colours)
+        if self.ending:
+            self.ending = False
+            self.send(b'E')
+
+    def timeout(self):
+        """Frames waiting for their time"""
+        if self.wanted is not None and self.frames:
+            self.serve()
 
     def close(self):
-        if self.helper:
-            self.helper.kill()
-            self.helper.wait()
-            self.helper = None
-        logger.info('PiTV disconnected after %d frames', self.frames)
+        self.stop()
+        logger.info('PiTV disconnected after %d frames', self.shown)
 
 
 class Service(object):
@@ -172,15 +360,19 @@ class Service(object):
     def run(self):
         logger.info('pitv service is running')
         while True:
-            fds = [self.a314d] + [s.helper.stdout for s in self.sessions.values() if s.helper]
-            readable, _, _ = select.select(fds, [], [], 5.0)
+            players = [s for s in self.sessions.values() if s.player]
+            fds = [self.a314d] + [s.player.ham.stdout for s in players]
+            waiting = any(s.wanted is not None and s.frames for s in self.sessions.values())
+            readable, _, _ = select.select(fds, [], [], 0.01 if waiting else 5.0)
             for fd in readable:
                 if fd is self.a314d:
                     self.handle_drv()
                 else:
-                    for s in list(self.sessions.values()):
-                        if s.helper and s.helper.stdout is fd:
-                            s.read_helper()
+                    for s in players:
+                        if s.player and s.player.ham.stdout is fd:
+                            s.read_frames()
+            for s in list(self.sessions.values()):
+                s.timeout()
 
 
 if __name__ == '__main__':
