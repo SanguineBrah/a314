@@ -47,13 +47,27 @@ them, and the password stays on the Pi.
 The window lists the server's libraries. Click a folder (a series, a
 season) to open it, and Back to go up; type in Find and press Return to
 search the films, series and episodes. Click a film or an episode, then
-click it again (or Play) to play it; Esc stops playing and goes back to
-the list. From Workbench 2.0 on, the cursor keys move through the list,
-Return opens or plays, and the left cursor key goes back.
+click it again (or Play) to play it. From Workbench 2.0 on, the cursor
+keys move through the list, Return opens or plays, and the left cursor
+key goes back.
 
-From a shell, `PiTV PLAY <item id>` plays a Jellyfin item at once, and
-`EVERY <n>` shows a new frame every n vertical blanks (2, the default,
-is 25 frames a second on PAL).
+While playing, moving the mouse or pressing a key brings up a bar at the
+bottom of the picture: the time, a bar to click to jump to any point,
+and buttons to jump back or on (10 seconds or a minute), to pause and to
+stop. It and the pointer hide again after 3 seconds (not while paused).
+The keys: Space pauses and goes on, the left and right cursor keys jump
+10 seconds, up and down a minute, and Esc stops and goes back to the
+list. Going on after a pause, or a jump, takes a second or two: the
+server starts again from there.
+
+Films (23.976 or 24 frames a second) are played 4% faster on a PAL
+Amiga, at 25, as PAL television does, so every frame is shown for the
+same time; the sound keeps its pitch. On an NTSC Amiga they are shown
+at their own speed, the frames held alternately for 3 and 2 vertical
+blanks, as NTSC television does. Other frame rates are shown as evenly
+as the vertical blanks allow.
+
+From a shell, `PiTV PLAY <item id>` plays a Jellyfin item at once.
 
 The Jellyfin password is sent from the Amiga to the Pi in the clear and
 is shown while it is typed; on the Pi it is kept in

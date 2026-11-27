@@ -5,16 +5,25 @@
 # HAM6, with the sound through PiAudio.
 #
 # The Jellyfin server transcodes the item to a small H.264 stream; ffmpeg
-# on the Pi decodes it, scales the picture to the Amiga's screen (25
-# frames a second) and the sound to PiAudio's format. pitvham turns each
+# on the Pi decodes it, scales the picture to the Amiga's screen and the
+# sound to PiAudio's format. pitvham turns each
 # frame into HAM6, and the service writes it straight into one of PiTV's
-# two bitplane buffers in A314 chip memory.
+# bitplane buffers in A314 chip memory.
+#
+# PiTV shows each frame for a whole number of vertical blanks, which the
+# service gives with it. An item whose frame rate is close to half the
+# vertical blank rate (a film, 23.976 or 24, on a PAL Amiga's 25) is played
+# that much faster, as PAL television does, with the sound's tempo changed
+# to match: every frame is shown for 2 vertical blanks. Other rates are
+# shown at their own rate, the frames held for 2 or 3 (24 on NTSC, the
+# 3:2 pulldown of NTSC television) or 1 or 2 vertical blanks (30 on PAL);
+# 50 and 60 are halved first.
 #
 # Picture and sound stay together because the sound sets the pace: ffmpeg
 # writes it into PiAudio's pipe, which empties only as fast as the Amiga
 # plays it, so the frames come out at the same pace and are shown after
-# PiAudio's buffering delay (av_delay). Without PiAudio, the picture runs
-# in real time on its own.
+# PiAudio's buffering delay (av_delay). Without PiAudio, PiTV's requests
+# set the pace: the service takes frames from ffmpeg only as PiTV asks.
 #
 # Settings: /etc/opt/a314/pitv.conf (JSON), e.g.
 #   {"server": "http://192.168.1.2:8096", "user": "amiga", "password": "..."}
@@ -31,6 +40,10 @@
 #   'P' key                play an item
 #   'F' buffer.b           fill this buffer with the next frame
 #   'X'                    stop playing (answered with 'E')
+#   'Y' pause.b            pause (1) or go on (0)
+#   'J' how.b value.l      jump: how 0, value seconds on (or back, below 0);
+#                         how 1, to value thousandths of the item's length
+#   'W'                    where playing is (answered with 'O')
 #   'G'                    the settings (answered with 'C')
 #   'C' server TAB user TAB password
 #                         new settings: they are tried, and saved if the
@@ -38,15 +51,22 @@
 # Pi -> Amiga:
 #   'I' kind key.w name    an entry of a list; kind 'F' (a folder) or 'V'
 #   'D' count.w            the end of a list
-#   'S' colours (16 words) the buffer has been filled: show it
+#   'S' colours (16 words) hold.b
+#                         the buffer has been filled: show it, for hold
+#                         vertical blanks
 #   'N'                    no frame this time
 #   'E'                    playing has ended (nothing more will be written)
+#   'O' position.l length.l state.b
+#                         where playing is, and the item's length, in
+#                         seconds (length 0: not known); state 0 playing,
+#                         1 paused, 2 starting
 #   'T' text               a message for the user
 #   'C' server TAB user    the settings (not the password)
 #   'K' ok.b               the new settings were saved (1) or not (0),
 #                         after a 'T' that says why
 
 import collections
+from fractions import Fraction
 import errno
 import fcntl
 import json
@@ -68,7 +88,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 SERVICE_NAME = 'pitv'
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 WIDTH = 320
 HEIGHTS = (200, 256)
 DEPTH = 6
@@ -76,6 +96,7 @@ COLOURS = 16
 FPS = 25                        # frames a second shown (50 Hz / 2); 30 on NTSC
 SPEED_RANGE = 0.06              # a source this close to it is played at its speed
 MAX_LAG = 6                     # frames behind before some are left out
+AHEAD = 3                       # frames read ahead without sound
 
 CONFIG_FILE = '/etc/opt/a314/pitv.conf'
 PIAUDIO_PIPE = '/tmp/piaudio_pipe'
@@ -178,25 +199,31 @@ class Jellyfin(object):
             'EnableImages': 'false', 'EnableUserData': 'false'}
         return entries(self.items(query))
 
-    def frame_rate(self, item_id):
-        """The item's frame rate (from its video stream), or None"""
+    def video_info(self, item_id):
+        """The item's frame rate (from its video stream) and length in
+        seconds, each None if not known"""
+        fps = length = None
         try:
+            self.sign_in()
             item = self.request('/Users/%s/Items/%s' % (self.user_id, urllib.parse.quote(item_id)))
+            if item.get('RunTimeTicks'):
+                length = item['RunTimeTicks'] / 1e7
             for ms in item.get('MediaStreams') or []:
                 if ms.get('Type') == 'Video':
-                    return float(ms.get('RealFrameRate') or ms.get('AverageFrameRate') or 0) or None
+                    fps = float(ms.get('RealFrameRate') or ms.get('AverageFrameRate') or 0) or None
+                    break
         except (Failed, ValueError, TypeError):
             pass
-        return None
+        return fps, length
 
-    def stream_url(self, item_id, max_width, max_height):
+    def stream_url(self, item_id, max_width, max_height, start=0):
         self.sign_in()
         q = urllib.parse.urlencode({
             'Static': 'false', 'MediaSourceId': item_id,
             'VideoCodec': 'h264', 'AudioCodec': 'aac',
             'MaxWidth': max_width, 'MaxHeight': max_height, 'VideoBitrate': 700000,
             'AudioBitrate': 96000, 'AudioChannels': 2, 'TranscodingMaxAudioChannels': 2,
-            'api_key': self.token})
+            'StartTimeTicks': int(start * 1e7), 'api_key': self.token})
         return '%s/Videos/%s/stream.ts?%s' % (self.server, urllib.parse.quote(item_id), q)
 
 
@@ -245,31 +272,46 @@ def piaudio_listening():
     return True
 
 
+def exact_rate(fps):
+    """A frame rate as a fraction: 24000/1001 for 23.976"""
+    if abs(fps - round(fps)) > 0.005 and abs(fps * 1.001 - round(fps * 1.001)) < 0.005:
+        return Fraction(round(fps * 1.001) * 1000, 1001)
+    return Fraction(fps).limit_denominator(100)
+
+
+def frame_rate(source_fps, vrate):
+    """The speed to play an item at, and the frame rate to show it at,
+    on an Amiga whose vertical blank rate is vrate"""
+    base = Fraction(vrate, 2)
+    if not source_fps:
+        return 1.0, base
+    fps = exact_rate(source_fps)
+    while fps > base * Fraction(5, 4):      # 50 and 60: every other frame
+        fps /= 2
+    if abs(base / fps - 1) <= SPEED_RANGE:
+        return float(base / fps), base
+    return 1.0, fps
+
+
 class Player(object):
     """ffmpeg and pitvham for one item: HAM6 frames come out of
     pitvham's stdout"""
 
-    def __init__(self, url, height, with_sound, source_fps, fps):
+    def __init__(self, url, height, with_sound, source_fps, vrate):
         # The Amiga's lores pixels aren't square: the screen is 4:3. Scale
         # to fit it, keeping the picture's shape, and letterbox.
         h = height
-        # A film (23.976 or 24 frames a second) is played a little faster,
-        # at the Amiga's rate, as PAL television does, with the sound's
-        # tempo (not its pitch) changed to match: then every frame is shown
-        # for the same time, where converting the rate would show one twice
-        # every second. Only with the sound, which sets the pace.
-        self.speed = 1.0
-        if with_sound and source_fps and abs(fps / source_fps - 1) <= SPEED_RANGE:
-            self.speed = fps / source_fps
-        rate = 'setpts=PTS/%.6f,fps=%d' % (self.speed, fps) if self.speed != 1.0 else 'fps=%d' % fps
+        self.vrate = vrate
+        self.speed, self.fps = frame_rate(source_fps, vrate)
+        rate = 'fps=%d/%d' % (self.fps.numerator, self.fps.denominator)
+        if self.speed != 1.0:
+            rate = 'setpts=PTS/%.6f,' % self.speed + rate
         vf = (rate + ",scale='if(gt(dar,4/3),%d,trunc(%d*dar*3/4/2)*2)':"
               "'if(gt(dar,4/3),trunc(%d*4/3/dar/2)*2,%d)',"
               "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black") % (WIDTH, h, h, h, WIDTH, h)
         # -y: PiAudio's pipe exists, and ffmpeg won't write to an existing
         # file without it
         cmd = ['ffmpeg', '-nostdin', '-y', '-loglevel', 'error']
-        if not with_sound:
-            cmd += ['-re']
         cmd += ['-i', url, '-map', '0:v:0', '-vf', vf, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']
         if with_sound:
             cmd += ['-map', '0:a:0?']
@@ -282,6 +324,17 @@ class Player(object):
         self.ffmpeg.stdout.close()
         fl = fcntl.fcntl(self.ham.stdout, fcntl.F_GETFL)
         fcntl.fcntl(self.ham.stdout, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+
+    def hold(self, n):
+        """How many vertical blanks frame n is shown for: frame n starts at
+        the vertical blank nearest to its time"""
+        def start(k):
+            return int(k * self.vrate / self.fps + Fraction(1, 2))
+        return start(n + 1) - start(n)
+
+    def position(self, n):
+        """The item's time at frame n, from the start of this player"""
+        return float(n * self.speed / self.fps)
 
     def stop(self):
         for p in (self.ffmpeg, self.ham):
@@ -345,8 +398,13 @@ class Session(object):
         self.shown = 0
         self.config = load_config()
         self.stats = Stats(self.config.get('stats'))
-        self.fps = FPS
         self.jellyfin = None
+        self.item = None                    # the Jellyfin id of what is playing
+        self.length = None
+        self.start = 0.0                    # where the player started, in seconds
+        self.read = 0                       # frames read from the player
+        self.served = 0                     # and written into PiTV's buffers
+        self.paused = False
         self.keys = []                      # Jellyfin ids; key n is keys[n - 1]
         self.delay = 0.0
         self.ending = False         # the item has ended: send 'E' when no write is under way
@@ -452,24 +510,39 @@ class Session(object):
             self.end_item()
             return
         try:
-            item_id = self.item_id(ref)
-            url = self.server().stream_url(item_id, 480, 360)
-            source_fps = self.server().frame_rate(item_id)
+            self.item = self.item_id(ref)
+            self.source_fps, self.length = self.server().video_info(self.item)
         except Failed as e:
             self.tell(str(e))
             self.end_item()
             return
+        self.paused = False
+        if not self.start_player(0.0):
+            return
+        p = self.player
+        logger.info('Playing %s (%s fps, %s s; shown at %.3f fps%s), %s', ref, self.source_fps or '?',
+            self.length and int(self.length) or '?', float(p.fps),
+            ', %.2f%% faster' % ((p.speed - 1) * 100) if p.speed != 1.0 else '',
+            'with sound' if self.sound else 'without sound (PiAudio not running)')
+        if not self.sound:
+            self.tell('No sound: start PiAudio on the Amiga for it')
+
+    def start_player(self, start):
+        """Starts playing the item from start (seconds)"""
+        try:
+            url = self.server().stream_url(self.item, 480, 360, start)
+        except Failed as e:
+            self.tell(str(e))
+            self.end_item()
+            return False
+        self.start, self.read, self.served = start, 0, 0
         self.played = False
         self.last_due = 0
-        sound = piaudio_listening()
-        self.delay = float(self.config.get('av_delay', AV_DELAY)) if sound else 0.0
-        self.fps = self.rate // 2 if self.rate in (50, 60) else FPS
-        self.player = Player(url, self.height, sound, source_fps, self.fps)
-        logger.info('Playing %s (%s fps, shown at %d%s), %s', ref, source_fps or '?', self.fps,
-            ', %.2f%% faster' % ((self.player.speed - 1) * 100) if self.player.speed != 1.0 else '',
-            'with sound' if sound else 'without sound (PiAudio not running)')
-        if not sound:
-            self.tell('No sound: start PiAudio on the Amiga for it')
+        self.sound = piaudio_listening()
+        self.delay = float(self.config.get('av_delay', AV_DELAY)) if self.sound else 0.0
+        rate = self.rate if self.rate in (50, 60) else 2 * FPS
+        self.player = Player(url, self.height, self.sound, self.source_fps, rate)
+        return True
 
     def stop(self):
         if self.player:
@@ -477,6 +550,48 @@ class Session(object):
             self.player = None
         self.inbuf = b''
         self.frames.clear()
+
+    def position(self):
+        """Where playing is: the time of the last frame given to PiTV"""
+        if not self.player:
+            return self.start
+        return self.start + self.player.position(self.served)
+
+    def pause(self, on):
+        if not self.item or on == self.paused or (not self.player and not self.paused):
+            return
+        if on:
+            # The player goes (it would go on filling PiAudio's pipe); a
+            # new one starts where it was. PiTV's request waits.
+            self.start = self.position()
+            self.stop()
+            self.paused = True
+        else:
+            self.paused = False
+            self.start_player(self.start)
+
+    def jump(self, how, value):
+        if not self.item or (not self.player and not self.paused):
+            return
+        if how == 0:
+            to = self.position() + value
+        elif self.length:
+            to = self.length * max(0, min(value, 1000)) / 1000
+        else:
+            return
+        if self.length:
+            to = min(to, self.length - 5)
+        to = max(0.0, to)
+        logger.info('Jump from %d s to %d s', self.position(), to)
+        self.stop()
+        if self.paused:
+            self.start = to
+        else:
+            self.start_player(to)
+
+    def where(self):
+        state = 1 if self.paused else 2 if self.player and not self.served else 0
+        self.send(b'O', struct.pack('>IIB', int(self.position()), int(self.length or 0), state))
 
     def process_msg_data(self, data):
         while len(data) >= 2:
@@ -507,6 +622,13 @@ class Session(object):
         elif kind == b'X':
             self.stop()
             self.end_item()
+        elif kind == b'Y' and payload:
+            self.pause(payload[0] == 1)
+        elif kind == b'J' and len(payload) >= 5:
+            how, value = struct.unpack('>Bi', payload[:5])
+            self.jump(how, value)
+        elif kind == b'W':
+            self.where()
         elif kind == b'F' and payload and self.buffers and payload[0] < len(self.buffers):
             self.wanted = payload[0]
             self.stats.request()
@@ -520,6 +642,7 @@ class Session(object):
         if not chunk:
             if self.played:
                 logger.info('The item has ended')
+                self.item = None
             else:
                 logger.warning('Nothing came from ffmpeg for the item')
                 self.tell('This item could not be played')
@@ -533,14 +656,17 @@ class Session(object):
             # Frames come in bursts (ffmpeg writes while PiAudio's pipe has
             # room): each is shown a frame's time after the one before, but
             # never long after it came, so the picture follows the sound
+            # Without sound, as soon as PiTV asks
             due = now + self.delay
-            if self.last_due and due < self.last_due + 1 / self.fps:
-                due = self.last_due + 1 / self.fps
+            step = float(self.player.hold(self.read)) / self.rate
+            if self.sound and self.last_due and due < self.last_due + step:
+                due = self.last_due + step
                 if due > now + self.delay + 0.3:
                     due = now + self.delay
             self.last_due = due
-            self.frames.append((due, self.inbuf[:self.frame_size]))
-            if len(self.frames) > 2 * self.fps:     # the Amiga isn't asking
+            self.frames.append((due, self.player.hold(self.read), self.inbuf[:self.frame_size]))
+            self.read += 1
+            if len(self.frames) > 50:               # the Amiga isn't asking
                 self.frames.popleft()
             self.inbuf = self.inbuf[self.frame_size:]
         self.serve()
@@ -554,16 +680,17 @@ class Session(object):
         frame = None
         while self.frames and self.frames[0][0] <= now:
             due = sum(1 for f in self.frames if f[0] <= now)
-            frame = self.frames.popleft()[1]
+            _, hold, frame = self.frames.popleft()
+            self.served += 1
             if due <= MAX_LAG:
                 break
             self.stats.skipped += 1
         if frame is None:
-            if not self.player:
+            if not self.player and not self.paused:
                 self.wanted = None
                 self.send(b'N')
             return
-        self.colours = frame[:COLOURS * 2]
+        self.colours = frame[:COLOURS * 2] + bytes([hold])
         # Only ever the buffer PiTV named, and only as much as it allocated
         self.service.write_mem(self, self.buffers[self.wanted], frame[COLOURS * 2:])
         self.writing = True
@@ -575,6 +702,8 @@ class Session(object):
         if self.writing:
             self.ending = True
         else:
+            self.item = None
+            self.paused = False
             self.wanted = None
             self.send(b'E')
 
@@ -649,7 +778,10 @@ class Service(object):
         signal.signal(signal.SIGTERM, self.stop_all)
         logger.info('pitv service is running')
         while True:
-            players = [s for s in self.sessions.values() if s.player]
+            # Without sound, frames are taken only as PiTV asks for them:
+            # ffmpeg waits
+            players = [s for s in self.sessions.values() if s.player and
+                       (s.sound or len(s.frames) < AHEAD)]
             fds = [self.a314d] + [s.player.ham.stdout for s in players]
             waiting = any(s.wanted is not None and s.frames for s in self.sessions.values())
             readable, _, _ = select.select(fds, [], [], 0.01 if waiting else 5.0)

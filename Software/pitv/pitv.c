@@ -7,15 +7,21 @@
  * does all of the work of playing: it decodes the video, turns each frame
  * into HAM6 and writes it straight into one of two bitplane buffers in
  * A314 chip memory; the Amiga only switches between the buffers and sets
- * the 16 colours, on the vertical blank. The sound goes through PiAudio.
+ * the 16 colours, on the vertical blank, holding each frame for as many
+ * vertical blanks as the Pi says. The sound goes through PiAudio.
+ *
+ * While playing, a control bar (its own small screen, below the picture)
+ * shows where playing is, and has buttons to pause, jump and stop; it and
+ * the pointer hide after a few seconds, and come back when the mouse
+ * moves or a key is pressed. Keys: Space pauses, Left and Right jump 10
+ * seconds, Up and Down a minute, Esc stops.
  *
  * Needs the trapdoor version of A314 with its memory as chip memory, as
- * VideoPlayer does. Esc stops playing.
+ * VideoPlayer does.
  *
- *   PiTV [PLAY <item>] [EVERY <n>]
+ *   PiTV [PLAY <item>]
  *       PLAY plays an item (a Jellyfin item id) at once, without the
- *       browser; EVERY shows a new frame every n vertical blanks (default
- *       2: 25 frames a second on PAL)
+ *       browser
  */
 
 #include <exec/types.h>
@@ -45,6 +51,11 @@
 #define DEPTH 6
 #define COLOURS 16
 #define KEY_ESC 0x45
+#define KEY_SPACE 0x40
+#define KEY_UP 0x4c
+#define KEY_DOWN 0x4d
+#define KEY_RIGHT 0x4e
+#define KEY_LEFT 0x4f
 
 /* Messages are a type byte, a length byte and that many bytes. Items are
    named by keys, "#<n>", which the service gives out as it lists them. */
@@ -55,19 +66,25 @@
 #define MSG_PLAY 'P'    /* key */
 #define MSG_FRAME 'F'   /* buffer: fill that buffer */
 #define MSG_STOP 'X'    /* stop playing (answered with MSG_END) */
+#define MSG_PAUSE 'Y'   /* 1: pause, 0: go on */
+#define MSG_JUMP 'J'    /* how, value.l: 0, seconds on (or back); 1, to thousandths */
+#define MSG_WHERE 'W'   /* where playing is (answered with MSG_POS) */
 #define MSG_GET 'G'     /* the settings (answered with MSG_SETTINGS) */
 #define MSG_SETTINGS 'C' /* server TAB user TAB password: new settings */
 /* Pi -> Amiga */
 #define MSG_ENTRY 'I'   /* kind ('F' folder, 'V' video), key.w, name */
 #define MSG_DONE 'D'    /* count.w: the end of a list */
-#define MSG_SHOW 'S'    /* 16 colours: the buffer is filled */
+#define MSG_SHOW 'S'    /* 16 colours, hold: the buffer is filled; show it
+			   for hold vertical blanks */
+#define MSG_POS 'O'     /* position.l, length.l (seconds), state (0 playing,
+			   1 paused, 2 starting) */
 #define MSG_NONE 'N'    /* nothing to show this time */
 #define MSG_END 'E'     /* playing has ended: nothing more will be written */
 #define MSG_TEXT 'T'    /* a message for the user (e.g. an error) */
 /* MSG_SETTINGS: server TAB user (from the Pi: no password) */
 #define MSG_SAVED 'K'   /* 1: the new settings were saved, 0: not */
 
-#define PROTOCOL_VERSION 3
+#define PROTOCOL_VERSION 4
 #define NBUF 3          /* on show, ready, being filled */
 
 #define MAX_ENTRIES 1000
@@ -109,8 +126,14 @@ static ULONG vblanks;
 static ULONG plane_size;
 static BOOL playing, waiting_frame, ended;
 /* Buffers with a frame (and its colours) waiting to be shown, in order */
-static int nready, ready_buf[NBUF - 1];
+static int nready, ready_buf[NBUF - 1], ready_hold[NBUF - 1];
 static UBYTE ready_colours[NBUF - 1][2 * COLOURS];
+/* Where playing is, from the Pi */
+static ULONG item_pos, item_len;
+static UBYTE state;
+static BOOL paused;
+
+static void draw_where(void);
 static struct VBlankData vblank_data;
 static struct Interrupt vblank_interrupt;
 static ULONG frames_shown;
@@ -272,6 +295,11 @@ static void put_long(UBYTE *p, ULONG v)
 	p[3] = v;
 }
 
+static ULONG get_long(const UBYTE *p)
+{
+	return ((ULONG)p[0] << 24) | ((ULONG)p[1] << 16) | ((ULONG)p[2] << 8) | p[3];
+}
+
 /* --- The list of entries --- */
 
 static void clear_entries(void)
@@ -431,10 +459,21 @@ static void handle_message(UBYTE kind, UBYTE *payload, int length)
 		/* Shown in its turn, on the vertical blank */
 		if (playing && length >= 2 * COLOURS && filling >= 0 && nready < NBUF - 1) {
 			memcpy(ready_colours[nready], payload, 2 * COLOURS);
+			ready_hold[nready] = length > 2 * COLOURS && payload[2 * COLOURS] ?
+				payload[2 * COLOURS] : 2;
 			ready_buf[nready++] = filling;
 		}
 		filling = -1;
 		waiting_frame = FALSE;
+		break;
+	case MSG_POS:
+		if (length >= 9) {
+			item_pos = get_long(payload);
+			item_len = get_long(payload + 4);
+			state = payload[8];
+			paused = state == 1;
+			draw_where();
+		}
 		break;
 	case MSG_NONE:
 		filling = -1;
@@ -559,8 +598,8 @@ static BOOL open_display(void)
 	nw.Height = height;
 	nw.DetailPen = (UBYTE)-1;
 	nw.BlockPen = (UBYTE)-1;
-	nw.IDCMPFlags = RAWKEY;
-	nw.Flags = BACKDROP | BORDERLESS | ACTIVATE | RMBTRAP | SIMPLE_REFRESH | NOCAREREFRESH;
+	nw.IDCMPFlags = RAWKEY | MOUSEBUTTONS | MOUSEMOVE;
+	nw.Flags = BACKDROP | BORDERLESS | ACTIVATE | RMBTRAP | REPORTMOUSE | SIMPLE_REFRESH | NOCAREREFRESH;
 	nw.Screen = screen;
 	nw.Type = CUSTOMSCREEN;
 	window = OpenWindow(&nw);
@@ -569,6 +608,230 @@ static BOOL open_display(void)
 		return FALSE;
 	}
 	return TRUE;
+}
+
+/* --- The control bar ---
+   A small screen of its own in front of the picture's bottom lines (HAM
+   can't show it): the time, a bar to jump with, and buttons. It goes
+   behind the picture to hide. */
+
+#define CTRL_H 28
+#define BAR_X 64
+#define BAR_W 192
+#define BAR_Y 5
+#define BUTTON_Y 15
+#define BUTTON_H 11
+
+enum { A_BACK60, A_BACK10, A_PAUSE, A_FWD10, A_FWD60, A_STOP, A_BAR, A_NONE };
+
+static const struct { WORD x, w; } buttons[] = {
+	{ 4, 32 }, { 40, 32 }, { 76, 56 }, { 136, 32 }, { 172, 32 }, { 268, 48 }
+};
+
+static struct TextAttr topaz8 = { (STRPTR)"topaz.font", 8, 0, 0 };
+static struct Screen *cscreen;
+static struct Window *cwindow;
+static UWORD *blank_pointer;    /* chip memory: an empty sprite */
+static BOOL controls_on;
+static ULONG hide_at, ask_at;
+
+static const char *button_label(int a)
+{
+	static const char *labels[] = { "-60", "-10", "Pause", "+10", "+60", "Stop" };
+	if (a == A_PAUSE && paused)
+		return "Play";
+	return labels[a];
+}
+
+static void draw_text(struct RastPort *rp, int x, int y, const char *text)
+{
+	Move(rp, x, y + rp->TxBaseline);
+	Text(rp, (STRPTR)text, strlen(text));
+}
+
+static void draw_button(int a)
+{
+	struct RastPort *rp = cwindow->RPort;
+	const char *label = button_label(a);
+	int x = buttons[a].x, w = buttons[a].w;
+	SetAPen(rp, 2);
+	RectFill(rp, x, BUTTON_Y, x + w - 1, BUTTON_Y + BUTTON_H - 1);
+	SetAPen(rp, 1);
+	draw_text(rp, x + (w - 8 * (int)strlen(label)) / 2, BUTTON_Y + 2, label);
+}
+
+static void time_text(char *out, ULONG t)
+{
+	sprintf(out, "%lu:%02lu:%02lu", t / 3600, t / 60 % 60, t % 60);
+}
+
+/* The time, the bar and the state */
+static void draw_where(void)
+{
+	struct RastPort *rp;
+	char text[16];
+	int fill = 0;
+
+	if (!controls_on)
+		return;
+	rp = cwindow->RPort;
+	SetAPen(rp, 0);
+	RectFill(rp, 0, 0, WIDTH - 1, BUTTON_Y - 2);
+	RectFill(rp, 208, BUTTON_Y, 264, BUTTON_Y + BUTTON_H - 1);
+	SetAPen(rp, 1);
+	time_text(text, item_pos);
+	draw_text(rp, BAR_X - 4 - 8 * strlen(text), 3, text);
+	if (item_len) {
+		time_text(text, item_len);
+		draw_text(rp, BAR_X + BAR_W + 4, 3, text);
+		fill = item_pos >= item_len ? BAR_W : item_pos * BAR_W / item_len;
+	}
+	SetAPen(rp, 2);
+	RectFill(rp, BAR_X, BAR_Y, BAR_X + BAR_W - 1, BAR_Y + 4);
+	if (fill) {
+		SetAPen(rp, 3);
+		RectFill(rp, BAR_X, BAR_Y, BAR_X + fill - 1, BAR_Y + 4);
+	}
+	if (state) {
+		SetAPen(rp, 1);
+		draw_text(rp, 208, BUTTON_Y + 2, state == 1 ? "Paused" : "Wait...");
+	}
+	draw_button(A_PAUSE);
+}
+
+static void draw_controls(void)
+{
+	int a;
+	SetDrMd(cwindow->RPort, JAM1);
+	SetAPen(cwindow->RPort, 0);
+	RectFill(cwindow->RPort, 0, 0, WIDTH - 1, CTRL_H - 1);
+	for (a = 0; a <= A_STOP; a++)
+		draw_button(a);
+	draw_where();
+}
+
+static BOOL open_controls(void)
+{
+	struct NewScreen ns;
+	struct NewWindow nw;
+
+	blank_pointer = AllocMem(12, MEMF_CHIP | MEMF_CLEAR);
+	if (!blank_pointer)
+		return FALSE;
+	memset(&ns, 0, sizeof(ns));
+	ns.TopEdge = height - CTRL_H;
+	ns.Width = WIDTH;
+	ns.Height = CTRL_H;
+	ns.Depth = 2;
+	ns.DetailPen = 0;
+	ns.BlockPen = 1;
+	ns.Type = CUSTOMSCREEN | SCREENQUIET | SCREENBEHIND;
+	ns.Font = &topaz8;
+	cscreen = OpenScreen(&ns);
+	if (!cscreen)
+		return FALSE;
+	SetRGB4(&cscreen->ViewPort, 0, 2, 2, 3);
+	SetRGB4(&cscreen->ViewPort, 1, 14, 14, 14);
+	SetRGB4(&cscreen->ViewPort, 2, 5, 5, 6);
+	SetRGB4(&cscreen->ViewPort, 3, 4, 8, 13);
+
+	memset(&nw, 0, sizeof(nw));
+	nw.Width = WIDTH;
+	nw.Height = CTRL_H;
+	nw.DetailPen = (UBYTE)-1;
+	nw.BlockPen = (UBYTE)-1;
+	nw.IDCMPFlags = RAWKEY | MOUSEBUTTONS | MOUSEMOVE;
+	/* Not a backdrop: that would be behind the (hidden) title bar */
+	nw.Flags = BORDERLESS | RMBTRAP | REPORTMOUSE | SIMPLE_REFRESH | NOCAREREFRESH;
+	nw.Screen = cscreen;
+	nw.Type = CUSTOMSCREEN;
+	cwindow = OpenWindow(&nw);
+	return cwindow != NULL;
+}
+
+static void close_controls(void)
+{
+	if (window && blank_pointer)
+		ClearPointer(window);
+	if (cwindow)
+		CloseWindow(cwindow);
+	cwindow = NULL;
+	if (cscreen)
+		CloseScreen(cscreen);
+	cscreen = NULL;
+	if (blank_pointer)
+		FreeMem(blank_pointer, 12);
+	blank_pointer = NULL;
+	controls_on = FALSE;
+}
+
+/* Shows the controls and the pointer, for 3 seconds from now (as long
+   as playing is paused) */
+static void show_controls(ULONG rate)
+{
+	hide_at = vblanks + 3 * rate;
+	if (controls_on || !cwindow)
+		return;
+	controls_on = TRUE;
+	ClearPointer(window);
+	draw_controls();
+	ScreenToFront(cscreen);
+	ask_at = vblanks;
+}
+
+static void hide_controls(void)
+{
+	if (!controls_on)
+		return;
+	controls_on = FALSE;
+	ScreenToBack(cscreen);
+	ActivateWindow(window);
+	SetPointer(window, blank_pointer, 1, 16, 0, 0);
+}
+
+static void jump(UBYTE how, LONG value)
+{
+	UBYTE m[5];
+	m[0] = how;
+	put_long(m + 1, (ULONG)value);
+	if (send_msg(MSG_JUMP, m, 5)) {
+		nready = 0;             /* the frames waiting are from before */
+		state = 2;
+		draw_where();
+		ask_at = vblanks;
+	}
+}
+
+static void control(int a, int x)
+{
+	switch (a) {
+	case A_BACK60: jump(0, -60); break;
+	case A_BACK10: jump(0, -10); break;
+	case A_FWD10: jump(0, 10); break;
+	case A_FWD60: jump(0, 60); break;
+	case A_BAR:
+		if (item_len)
+			jump(1, (x - BAR_X) * 1000L / BAR_W);
+		break;
+	case A_PAUSE:
+		paused = !paused;
+		state = paused ? 1 : 2;
+		send_msg(MSG_PAUSE, paused ? "\1" : "\0", 1);
+		draw_where();
+		ask_at = vblanks;
+		break;
+	}
+}
+
+static int control_at(int x, int y)
+{
+	int a;
+	if (y < BUTTON_Y - 2 && x >= BAR_X - 2 && x < BAR_X + BAR_W + 2)
+		return A_BAR;
+	for (a = 0; a <= A_STOP; a++)
+		if (y >= BUTTON_Y && x >= buttons[a].x && x < buttons[a].x + buttons[a].w)
+			return a;
+	return A_NONE;
 }
 
 /* Frees the display; the buffers only if the Pi can't be writing into them */
@@ -596,7 +859,7 @@ static void close_display(void)
 
 /* Plays an item ("#<key>" or a Jellyfin id) on the HAM screen until it
    ends, or the user stops it */
-static void play(const char *ref, int every)
+static void play(const char *ref)
 {
 	UBYTE hello[7 + 4 * NBUF];
 	int i;
@@ -606,12 +869,19 @@ static void play(const char *ref, int every)
 
 	message[0] = 0;
 	frames_shown = 0;
-	ended = waiting_frame = FALSE;
+	ended = waiting_frame = paused = FALSE;
 	vblanks = 0;
+	item_pos = item_len = 0;
+	state = 2;
 	if (!open_display()) {
 		close_display();
 		return;
 	}
+	/* Without them, playing works as before: the keys still do */
+	if (!open_controls())
+		close_controls();
+	else
+		SetPointer(window, blank_pointer, 1, 16, 0, 0);
 	rate = (GfxBase->DisplayFlags & PAL) ? 50 : 60;
 	hello[0] = PROTOCOL_VERSION;
 	hello[1] = WIDTH >> 8;
@@ -624,6 +894,7 @@ static void play(const char *ref, int every)
 		put_long(&hello[7 + 4 * i], TranslateAddressA314(buffers[i]));
 	if (!send_msg(MSG_HELLO, hello, sizeof(hello)) || !send_msg(MSG_PLAY, ref, strlen(ref))) {
 		strcpy(message, "The pitv service on the Pi ended the connection");
+		close_controls();
 		close_display();
 		return;
 	}
@@ -647,6 +918,8 @@ static void play(const char *ref, int every)
 	} else
 		quit = TRUE;
 	sigs = (1L << mp->mp_SigBit) | (1L << window->UserPort->mp_SigBit) | SIGBREAKF_CTRL_C;
+	if (cwindow)
+		sigs |= 1L << cwindow->UserPort->mp_SigBit;
 	if (vblank_bit >= 0)
 		sigs |= 1L << vblank_bit;
 
@@ -656,19 +929,29 @@ static void play(const char *ref, int every)
 
 		if (vblank_bit >= 0 && (sig & (1L << vblank_bit))) {
 			vblanks++;
-			/* Frames change every "every" vertical blanks exactly: the
-			   swap is made on the vertical blank, if the hidden buffer
-			   has its frame (if not, as soon as it has, and the beat
-			   starts again from there) */
+			/* Each frame is shown for its hold (vertical blanks)
+			   exactly: the swap is made on the vertical blank, if the
+			   next frame is ready (if not, as soon as it is, and the
+			   beat starts again from there) */
 			if (nready > 0 && vblanks >= next_swap) {
-				int k;
+				int k, hold = ready_hold[0];
 				show(ready_buf[0], ready_colours[0]);
 				for (k = 1; k < nready; k++) {
 					ready_buf[k - 1] = ready_buf[k];
+					ready_hold[k - 1] = ready_hold[k];
 					memcpy(ready_colours[k - 1], ready_colours[k], 2 * COLOURS);
 				}
 				nready--;
-				next_swap = (vblanks == next_swap ? next_swap : vblanks) + every;
+				next_swap = (vblanks == next_swap ? next_swap : vblanks) + hold;
+			}
+			if (controls_on) {
+				if (!paused && vblanks >= hide_at)
+					hide_controls();
+				else if (vblanks >= ask_at) {
+					/* where playing is, twice a second */
+					send_msg(MSG_WHERE, NULL, 0);
+					ask_at = vblanks + rate / 2;
+				}
 			}
 			if (!started_at)
 				started_at = vblanks;
@@ -679,10 +962,33 @@ static void play(const char *ref, int every)
 			if (playing)
 				request_frame();
 		}
-		while ((im = (struct IntuiMessage *)GetMsg(window->UserPort))) {
-			if (im->Class == RAWKEY && im->Code == KEY_ESC)
-				quit = TRUE;
-			ReplyMsg((struct Message *)im);
+		for (i = 0; i < 2; i++) {
+			struct Window *w = i ? cwindow : window;
+			while (w && (im = (struct IntuiMessage *)GetMsg(w->UserPort))) {
+				ULONG class = im->Class;
+				UWORD code = im->Code;
+				WORD x = im->MouseX, y = im->MouseY;
+				ReplyMsg((struct Message *)im);
+				if (class == RAWKEY && (code & 0x80))
+					continue;       /* a key let go */
+				show_controls(rate);
+				if (class == RAWKEY) {
+					switch (code) {
+					case KEY_ESC: quit = TRUE; break;
+					case KEY_SPACE: control(A_PAUSE, 0); break;
+					case KEY_LEFT: control(A_BACK10, 0); break;
+					case KEY_RIGHT: control(A_FWD10, 0); break;
+					case KEY_UP: control(A_FWD60, 0); break;
+					case KEY_DOWN: control(A_BACK60, 0); break;
+					}
+				} else if (class == MOUSEBUTTONS && code == SELECTDOWN && w == cwindow) {
+					int a = control_at(x, y);
+					if (a == A_STOP)
+						quit = TRUE;
+					else if (a != A_NONE)
+						control(a, x);
+				}
+			}
 		}
 		if (sig & SIGBREAKF_CTRL_C)
 			quit = TRUE;
@@ -692,6 +998,7 @@ static void play(const char *ref, int every)
 		RemIntServer(INTB_VERTB, &vblank_interrupt);
 		FreeSignal(vblank_bit);
 	}
+	close_controls();
 
 	/* Stopped by the user: the Pi stops, and answers with the end once it
 	   isn't writing; wait for that (3 seconds at most) */
@@ -738,7 +1045,7 @@ static void go_back(void)
 	}
 }
 
-static void choose(int line, int every)
+static void choose(int line)
 {
 	char ref[8];
 	if (line < 0 || line >= nentries || loading)
@@ -767,7 +1074,7 @@ static void choose(int line, int every)
 	path[depth].line = line;
 	sprintf(ref, "#%u", keys[line]);
 	set_status("Playing...");
-	play(ref, every);
+	play(ref);
 	set_status(message[0] ? message : lines[line]);
 	message[0] = 0;
 }
@@ -841,7 +1148,7 @@ static BOOL edit_settings(void)
 	return changed;
 }
 
-static void browse(int every)
+static void browse(void)
 {
 	struct GuiEvent ev;
 	BOOL quit = FALSE;
@@ -883,7 +1190,7 @@ static void browse(int every)
 					break;
 				case RAW_RIGHT:
 					if (selected >= 0 && kinds[selected] == 'F')
-						choose(selected, every);
+						choose(selected);
 					break;
 				case RAW_LEFT:
 					go_back();
@@ -892,15 +1199,15 @@ static void browse(int every)
 			} else if (ev.type == GUI_EV_KEY && (ev.value == 13 || ev.value == 10)) {
 				/* Return opens a folder or plays */
 				if (selected >= 0)
-					choose(selected, every);
+					choose(selected);
 			} else if (ev.type == GUI_EV_GADGET) {
 				switch (ev.id) {
 				case ID_LIST:
-					choose(ev.value, every);
+					choose(ev.value);
 					break;
 				case ID_PLAY:
 					if (selected >= 0)
-						choose(selected, every);
+						choose(selected);
 					break;
 				case ID_BACK:
 					go_back();
@@ -951,17 +1258,12 @@ out:
 
 int main(int argc, char **argv)
 {
-	int every = 2, rc = 0, i;
+	int rc = 0, i;
 	char *item = NULL;
 
-	for (i = 1; i < argc - 1; i++) {
-		if (same_word(argv[i], "EVERY"))
-			every = atoi(argv[i + 1]);
+	for (i = 1; i < argc - 1; i++)
 		if (same_word(argv[i], "PLAY"))
 			item = argv[i + 1];
-	}
-	if (every < 1)
-		every = 1;
 	if (item && strlen(item) > 200)
 		item = NULL;
 
@@ -1001,13 +1303,13 @@ int main(int argc, char **argv)
 	start_read();
 
 	if (item) {
-		play(item, every);
+		play(item);
 		if (message[0]) {
 			say("%s\n", message);
 			rc = 10;
 		}
 	} else
-		browse(every);
+		browse();
 
 	/* a314.device can't abort a request: after the reset, the pending
 	   ones end by themselves */
