@@ -67,7 +67,8 @@
 /* MSG_SETTINGS: server TAB user (from the Pi: no password) */
 #define MSG_SAVED 'K'   /* 1: the new settings were saved, 0: not */
 
-#define PROTOCOL_VERSION 2
+#define PROTOCOL_VERSION 3
+#define NBUF 3          /* on show, ready, being filled */
 
 #define MAX_ENTRIES 1000
 #define NAME_LEN 64
@@ -98,10 +99,18 @@ static char message[256];       /* the last message from the Pi */
 /* Playing */
 static struct Screen *screen;
 static struct Window *window;
-static UBYTE *buffers[2];
-static int height, back;        /* back: the buffer the Pi fills next */
+static UBYTE *buffers[NBUF];
+static int height;
+static int shown;               /* the buffer on show */
+static int filling;             /* the buffer the Pi is filling, or -1 */
+static ULONG free_from[NBUF];   /* the vertical blank from which a buffer that
+				   was on show is hidden, and can be filled */
+static ULONG vblanks;
 static ULONG plane_size;
 static BOOL playing, waiting_frame, ended;
+/* Buffers with a frame (and its colours) waiting to be shown, in order */
+static int nready, ready_buf[NBUF - 1];
+static UBYTE ready_colours[NBUF - 1][2 * COLOURS];
 static struct VBlankData vblank_data;
 static struct Interrupt vblank_interrupt;
 static ULONG frames_shown;
@@ -371,19 +380,35 @@ static void load_place(void)
 
 /* --- Playing --- */
 
+/* Asks the Pi to fill a buffer, if one is free: not on show, not waiting
+   to be shown, and hidden since a vertical blank */
 static void request_frame(void)
 {
+	int i, k;
+	if (ended || stream_closed || waiting_frame || pending_write || nready >= NBUF - 1)
+		return;
+	for (i = 0; i < NBUF; i++) {
+		if (i == shown || free_from[i] > vblanks)
+			continue;
+		for (k = 0; k < nready && ready_buf[k] != i; k++)
+			;
+		if (k == nready)
+			break;
+	}
+	if (i == NBUF)
+		return;
+	filling = i;
 	awbuf[0] = MSG_FRAME;
 	awbuf[1] = 1;
-	awbuf[2] = back;
+	awbuf[2] = i;
 	start_cmd(wmsg, A314_WRITE, awbuf, 3);
 	pending_write = TRUE;
 	waiting_frame = TRUE;
 }
 
-static void show(UBYTE *colours)
+static void show(int buf, UBYTE *colours)
 {
-	UBYTE *b = buffers[back];
+	UBYTE *b = buffers[buf];
 	UWORD *ct = (UWORD *)screen->ViewPort.ColorMap->ColorTable;
 	int i;
 
@@ -393,7 +418,9 @@ static void show(UBYTE *colours)
 		screen->BitMap.Planes[i] = b + i * plane_size;
 	MakeScreen(screen);
 	RethinkDisplay();
-	back ^= 1;
+	/* The one that was on show is hidden from the next vertical blank */
+	free_from[shown] = vblanks + 1;
+	shown = buf;
 	frames_shown++;
 }
 
@@ -401,11 +428,16 @@ static void handle_message(UBYTE kind, UBYTE *payload, int length)
 {
 	switch (kind) {
 	case MSG_SHOW:
-		if (playing && length >= 2 * COLOURS)
-			show(payload);
+		/* Shown in its turn, on the vertical blank */
+		if (playing && length >= 2 * COLOURS && filling >= 0 && nready < NBUF - 1) {
+			memcpy(ready_colours[nready], payload, 2 * COLOURS);
+			ready_buf[nready++] = filling;
+		}
+		filling = -1;
 		waiting_frame = FALSE;
 		break;
 	case MSG_NONE:
+		filling = -1;
 		waiting_frame = FALSE;
 		break;
 	case MSG_END:
@@ -427,9 +459,10 @@ static void handle_message(UBYTE kind, UBYTE *payload, int length)
 		if (settings_gui) {
 			gui_set_text(settings_gui, ID_S_STATUS, message);
 			message[0] = 0;
-		} else if (!gui)
+		} else if (!gui) {
 			say("%s\n", message);
-		else if (!playing && !loading) {
+			message[0] = 0;         /* said: not again at the end */
+		} else if (!playing && !loading) {
 			set_status(message);
 			message[0] = 0;
 		}
@@ -492,7 +525,7 @@ static BOOL open_display(void)
 
 	height = (GfxBase->DisplayFlags & PAL) ? 256 : 200;
 	plane_size = (WIDTH / 8) * height;
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < NBUF; i++) {
 		buffers[i] = AllocMem(plane_size * DEPTH, MEMF_A314 | MEMF_CHIP | MEMF_CLEAR);
 		if (!buffers[i]) {
 			strcpy(message, "Not enough A314 chip memory (PiTV needs the trapdoor A314 as chip memory)");
@@ -550,11 +583,11 @@ static void close_display(void)
 	screen = NULL;
 	if (waiting_frame && !stream_closed) {
 		strcpy(message, "The Pi didn't answer: PiTV leaves its buffers allocated to be safe");
-		for (i = 0; i < 2; i++)
+		for (i = 0; i < NBUF; i++)
 			buffers[i] = NULL;
 		return;
 	}
-	for (i = 0; i < 2; i++)
+	for (i = 0; i < NBUF; i++)
 		if (buffers[i]) {
 			FreeMem(buffers[i], plane_size * DEPTH);
 			buffers[i] = NULL;
@@ -565,14 +598,16 @@ static void close_display(void)
    ends, or the user stops it */
 static void play(const char *ref, int every)
 {
-	UBYTE hello[15];
+	UBYTE hello[7 + 4 * NBUF];
+	int i;
 	BYTE vblank_bit;
-	ULONG vblanks = 0, next_at = 0, started_at = 0, rate, sigs;
+	ULONG next_swap = 0, started_at = 0, rate, sigs;
 	BOOL quit = FALSE;
 
 	message[0] = 0;
 	frames_shown = 0;
 	ended = waiting_frame = FALSE;
+	vblanks = 0;
 	if (!open_display()) {
 		close_display();
 		return;
@@ -585,14 +620,18 @@ static void play(const char *ref, int every)
 	hello[4] = height & 255;
 	hello[5] = 0;
 	hello[6] = rate;
-	put_long(&hello[7], TranslateAddressA314(buffers[0]));
-	put_long(&hello[11], TranslateAddressA314(buffers[1]));
-	if (!send_msg(MSG_HELLO, hello, 15) || !send_msg(MSG_PLAY, ref, strlen(ref))) {
+	for (i = 0; i < NBUF; i++)
+		put_long(&hello[7 + 4 * i], TranslateAddressA314(buffers[i]));
+	if (!send_msg(MSG_HELLO, hello, sizeof(hello)) || !send_msg(MSG_PLAY, ref, strlen(ref))) {
 		strcpy(message, "The pitv service on the Pi ended the connection");
 		close_display();
 		return;
 	}
-	back = 1;               /* buffer 0 is on show */
+	shown = 0;              /* buffer 0 is on show (blank) */
+	filling = -1;
+	nready = 0;
+	for (i = 0; i < NBUF; i++)
+		free_from[i] = 0;
 	playing = TRUE;
 
 	vblank_bit = AllocSignal(-1);
@@ -617,15 +656,29 @@ static void play(const char *ref, int every)
 
 		if (vblank_bit >= 0 && (sig & (1L << vblank_bit))) {
 			vblanks++;
-			if (!waiting_frame && !pending_write && vblanks >= next_at) {
-				if (!started_at)
-					started_at = vblanks;
-				request_frame();
-				next_at = vblanks + every;
+			/* Frames change every "every" vertical blanks exactly: the
+			   swap is made on the vertical blank, if the hidden buffer
+			   has its frame (if not, as soon as it has, and the beat
+			   starts again from there) */
+			if (nready > 0 && vblanks >= next_swap) {
+				int k;
+				show(ready_buf[0], ready_colours[0]);
+				for (k = 1; k < nready; k++) {
+					ready_buf[k - 1] = ready_buf[k];
+					memcpy(ready_colours[k - 1], ready_colours[k], 2 * COLOURS);
+				}
+				nready--;
+				next_swap = (vblanks == next_swap ? next_swap : vblanks) + every;
 			}
+			if (!started_at)
+				started_at = vblanks;
+			request_frame();
 		}
-		if (sig & (1L << mp->mp_SigBit))
+		if (sig & (1L << mp->mp_SigBit)) {
 			handle_port();
+			if (playing)
+				request_frame();
+		}
 		while ((im = (struct IntuiMessage *)GetMsg(window->UserPort))) {
 			if (im->Class == RAWKEY && im->Code == KEY_ESC)
 				quit = TRUE;
