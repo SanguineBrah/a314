@@ -54,9 +54,11 @@ key goes back.
 While playing, moving the mouse or pressing a key brings up a bar at the
 bottom of the picture: the time, a bar to click to jump to any point,
 and buttons to jump back or on (10 seconds or a minute), to pause and to
-stop. It and the pointer hide again after 3 seconds (not while paused).
-The keys: Space pauses and goes on, the left and right cursor keys jump
-10 seconds, up and down a minute, and Esc stops and goes back to the
+stop. With an episode of a series, |< and >| play the episode before
+and the next one. The bar and the pointer hide again after 3 seconds
+(not while paused). The keys: Space pauses and goes on, the left and
+right cursor keys jump 10 seconds, up and down a minute, P and N play
+the episode before and the next one, and Esc stops and goes back to the
 list. Going on after a pause, or a jump, takes a second or two: the
 server starts again from there.
 

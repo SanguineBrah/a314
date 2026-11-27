@@ -14,7 +14,8 @@
  * shows where playing is, and has buttons to pause, jump and stop; it and
  * the pointer hide after a few seconds, and come back when the mouse
  * moves or a key is pressed. Keys: Space pauses, Left and Right jump 10
- * seconds, Up and Down a minute, Esc stops.
+ * seconds, Up and Down a minute, N and P play the next episode of a
+ * series or the one before, Esc stops.
  *
  * Needs the trapdoor version of A314 with its memory as chip memory, as
  * VideoPlayer does.
@@ -56,6 +57,8 @@
 #define KEY_DOWN 0x4d
 #define KEY_RIGHT 0x4e
 #define KEY_LEFT 0x4f
+#define KEY_N 0x36
+#define KEY_P 0x19
 
 /* Messages are a type byte, a length byte and that many bytes. Items are
    named by keys, "#<n>", which the service gives out as it lists them. */
@@ -69,6 +72,7 @@
 #define MSG_PAUSE 'Y'   /* 1: pause, 0: go on */
 #define MSG_JUMP 'J'    /* how, value.l: 0, seconds on (or back); 1, to thousandths */
 #define MSG_WHERE 'W'   /* where playing is (answered with MSG_POS) */
+#define MSG_EPISODE 'V' /* 1: the next episode, 255: the one before */
 #define MSG_GET 'G'     /* the settings (answered with MSG_SETTINGS) */
 #define MSG_SETTINGS 'C' /* server TAB user TAB password: new settings */
 /* Pi -> Amiga */
@@ -77,14 +81,15 @@
 #define MSG_SHOW 'S'    /* 16 colours, hold: the buffer is filled; show it
 			   for hold vertical blanks */
 #define MSG_POS 'O'     /* position.l, length.l (seconds), state (0 playing,
-			   1 paused, 2 starting) */
+			   1 paused, 2 starting), episodes (bit 0: one
+			   before, bit 1: one after) */
 #define MSG_NONE 'N'    /* nothing to show this time */
 #define MSG_END 'E'     /* playing has ended: nothing more will be written */
 #define MSG_TEXT 'T'    /* a message for the user (e.g. an error) */
 /* MSG_SETTINGS: server TAB user (from the Pi: no password) */
 #define MSG_SAVED 'K'   /* 1: the new settings were saved, 0: not */
 
-#define PROTOCOL_VERSION 4
+#define PROTOCOL_VERSION 5
 #define NBUF 3          /* on show, ready, being filled */
 
 #define MAX_ENTRIES 1000
@@ -130,7 +135,7 @@ static int nready, ready_buf[NBUF - 1], ready_hold[NBUF - 1];
 static UBYTE ready_colours[NBUF - 1][2 * COLOURS];
 /* Where playing is, from the Pi */
 static ULONG item_pos, item_len;
-static UBYTE state;
+static UBYTE state, episodes;
 static BOOL paused;
 
 static void draw_where(void);
@@ -471,6 +476,7 @@ static void handle_message(UBYTE kind, UBYTE *payload, int length)
 			item_pos = get_long(payload);
 			item_len = get_long(payload + 4);
 			state = payload[8];
+			episodes = length >= 10 ? payload[9] : 0;
 			paused = state == 1;
 			draw_where();
 		}
@@ -618,14 +624,16 @@ static BOOL open_display(void)
 #define CTRL_H 28
 #define BAR_X 64
 #define BAR_W 192
-#define BAR_Y 5
+#define BAR_Y 2
+#define BAR_H 10
 #define BUTTON_Y 15
 #define BUTTON_H 11
 
-enum { A_BACK60, A_BACK10, A_PAUSE, A_FWD10, A_FWD60, A_STOP, A_BAR, A_NONE };
+enum { A_PREV, A_BACK60, A_BACK10, A_PAUSE, A_FWD10, A_FWD60, A_NEXT, A_STOP, A_BAR, A_NONE };
 
 static const struct { WORD x, w; } buttons[] = {
-	{ 4, 32 }, { 40, 32 }, { 76, 56 }, { 136, 32 }, { 172, 32 }, { 268, 48 }
+	{ 4, 28 }, { 36, 32 }, { 72, 32 }, { 108, 56 }, { 168, 32 }, { 204, 32 }, { 240, 28 },
+	{ 276, 40 }
 };
 
 static struct TextAttr topaz8 = { (STRPTR)"topaz.font", 8, 0, 0 };
@@ -637,7 +645,7 @@ static ULONG hide_at, ask_at;
 
 static const char *button_label(int a)
 {
-	static const char *labels[] = { "-60", "-10", "Pause", "+10", "+60", "Stop" };
+	static const char *labels[] = { "|<", "-60", "-10", "Pause", "+10", "+60", ">|", "Stop" };
 	if (a == A_PAUSE && paused)
 		return "Play";
 	return labels[a];
@@ -649,11 +657,22 @@ static void draw_text(struct RastPort *rp, int x, int y, const char *text)
 	Text(rp, (STRPTR)text, strlen(text));
 }
 
+/* The episode buttons are there only when there is such an episode */
+static BOOL button_there(int a)
+{
+	return (a != A_PREV || (episodes & 1)) && (a != A_NEXT || (episodes & 2));
+}
+
 static void draw_button(int a)
 {
 	struct RastPort *rp = cwindow->RPort;
 	const char *label = button_label(a);
 	int x = buttons[a].x, w = buttons[a].w;
+	if (!button_there(a)) {
+		SetAPen(rp, 0);
+		RectFill(rp, x, BUTTON_Y, x + w - 1, BUTTON_Y + BUTTON_H - 1);
+		return;
+	}
 	SetAPen(rp, 2);
 	RectFill(rp, x, BUTTON_Y, x + w - 1, BUTTON_Y + BUTTON_H - 1);
 	SetAPen(rp, 1);
@@ -677,26 +696,29 @@ static void draw_where(void)
 	rp = cwindow->RPort;
 	SetAPen(rp, 0);
 	RectFill(rp, 0, 0, WIDTH - 1, BUTTON_Y - 2);
-	RectFill(rp, 208, BUTTON_Y, 264, BUTTON_Y + BUTTON_H - 1);
 	SetAPen(rp, 1);
 	time_text(text, item_pos);
-	draw_text(rp, BAR_X - 4 - 8 * strlen(text), 3, text);
+	draw_text(rp, BAR_X - 4 - 8 * strlen(text), BAR_Y + 1, text);
 	if (item_len) {
 		time_text(text, item_len);
-		draw_text(rp, BAR_X + BAR_W + 4, 3, text);
+		draw_text(rp, BAR_X + BAR_W + 4, BAR_Y + 1, text);
 		fill = item_pos >= item_len ? BAR_W : item_pos * BAR_W / item_len;
 	}
 	SetAPen(rp, 2);
-	RectFill(rp, BAR_X, BAR_Y, BAR_X + BAR_W - 1, BAR_Y + 4);
+	RectFill(rp, BAR_X, BAR_Y, BAR_X + BAR_W - 1, BAR_Y + BAR_H - 1);
 	if (fill) {
 		SetAPen(rp, 3);
-		RectFill(rp, BAR_X, BAR_Y, BAR_X + fill - 1, BAR_Y + 4);
+		RectFill(rp, BAR_X, BAR_Y, BAR_X + fill - 1, BAR_Y + BAR_H - 1);
 	}
 	if (state) {
+		/* in the bar */
+		const char *text = state == 1 ? "Paused" : "Wait...";
 		SetAPen(rp, 1);
-		draw_text(rp, 208, BUTTON_Y + 2, state == 1 ? "Paused" : "Wait...");
+		draw_text(rp, BAR_X + (BAR_W - 8 * (int)strlen(text)) / 2, BAR_Y + 1, text);
 	}
+	draw_button(A_PREV);
 	draw_button(A_PAUSE);
+	draw_button(A_NEXT);
 }
 
 static void draw_controls(void)
@@ -802,9 +824,26 @@ static void jump(UBYTE how, LONG value)
 	}
 }
 
+static void episode(int a)
+{
+	if (!button_there(a))
+		return;
+	if (send_msg(MSG_EPISODE, a == A_NEXT ? "\1" : "\377", 1)) {
+		nready = 0;             /* the frames waiting are from before */
+		state = 2;
+		paused = FALSE;
+		draw_where();
+		ask_at = vblanks;
+	}
+}
+
 static void control(int a, int x)
 {
 	switch (a) {
+	case A_PREV:
+	case A_NEXT:
+		episode(a);
+		break;
 	case A_BACK60: jump(0, -60); break;
 	case A_BACK10: jump(0, -10); break;
 	case A_FWD10: jump(0, 10); break;
@@ -829,7 +868,8 @@ static int control_at(int x, int y)
 	if (y < BUTTON_Y - 2 && x >= BAR_X - 2 && x < BAR_X + BAR_W + 2)
 		return A_BAR;
 	for (a = 0; a <= A_STOP; a++)
-		if (y >= BUTTON_Y && x >= buttons[a].x && x < buttons[a].x + buttons[a].w)
+		if (y >= BUTTON_Y && x >= buttons[a].x && x < buttons[a].x + buttons[a].w &&
+		    button_there(a))
 			return a;
 	return A_NONE;
 }
@@ -873,6 +913,8 @@ static void play(const char *ref)
 	vblanks = 0;
 	item_pos = item_len = 0;
 	state = 2;
+	episodes = 0;
+	ask_at = 0;
 	if (!open_display()) {
 		close_display();
 		return;
@@ -944,14 +986,14 @@ static void play(const char *ref)
 				nready--;
 				next_swap = (vblanks == next_swap ? next_swap : vblanks) + hold;
 			}
-			if (controls_on) {
-				if (!paused && vblanks >= hide_at)
-					hide_controls();
-				else if (vblanks >= ask_at) {
-					/* where playing is, twice a second */
-					send_msg(MSG_WHERE, NULL, 0);
-					ask_at = vblanks + rate / 2;
-				}
+			if (controls_on && !paused && vblanks >= hide_at)
+				hide_controls();
+			else if (vblanks >= ask_at) {
+				/* where playing is: twice a second with the controls
+				   on show, every 2 seconds without (for the episode
+				   keys, and to show the controls up to date) */
+				send_msg(MSG_WHERE, NULL, 0);
+				ask_at = vblanks + (controls_on ? rate / 2 : 2 * rate);
 			}
 			if (!started_at)
 				started_at = vblanks;
@@ -980,6 +1022,8 @@ static void play(const char *ref)
 					case KEY_RIGHT: control(A_FWD10, 0); break;
 					case KEY_UP: control(A_FWD60, 0); break;
 					case KEY_DOWN: control(A_BACK60, 0); break;
+					case KEY_N: control(A_NEXT, 0); break;
+					case KEY_P: control(A_PREV, 0); break;
 					}
 				} else if (class == MOUSEBUTTONS && code == SELECTDOWN && w == cwindow) {
 					int a = control_at(x, y);

@@ -44,6 +44,8 @@
 #   'J' how.b value.l      jump: how 0, value seconds on (or back, below 0);
 #                         how 1, to value thousandths of the item's length
 #   'W'                    where playing is (answered with 'O')
+#   'V' step.b             play the next episode of the series (1) or the
+#                         one before (255)
 #   'G'                    the settings (answered with 'C')
 #   'C' server TAB user TAB password
 #                         new settings: they are tried, and saved if the
@@ -56,10 +58,11 @@
 #                         vertical blanks
 #   'N'                    no frame this time
 #   'E'                    playing has ended (nothing more will be written)
-#   'O' position.l length.l state.b
+#   'O' position.l length.l state.b episodes.b
 #                         where playing is, and the item's length, in
 #                         seconds (length 0: not known); state 0 playing,
-#                         1 paused, 2 starting
+#                         1 paused, 2 starting; episodes: bit 0, there is
+#                         an episode before this one, bit 1, one after
 #   'T' text               a message for the user
 #   'C' server TAB user    the settings (not the password)
 #   'K' ok.b               the new settings were saved (1) or not (0),
@@ -88,7 +91,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 SERVICE_NAME = 'pitv'
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 WIDTH = 320
 HEIGHTS = (200, 256)
 DEPTH = 6
@@ -200,12 +203,14 @@ class Jellyfin(object):
         return entries(self.items(query))
 
     def video_info(self, item_id):
-        """The item's frame rate (from its video stream) and length in
-        seconds, each None if not known"""
-        fps = length = None
+        """The item's frame rate (from its video stream), length in
+        seconds and series (if it is an episode), each None if not known"""
+        fps = length = series = None
         try:
             self.sign_in()
             item = self.request('/Users/%s/Items/%s' % (self.user_id, urllib.parse.quote(item_id)))
+            if item.get('Type') == 'Episode':
+                series = item.get('SeriesId')
             if item.get('RunTimeTicks'):
                 length = item['RunTimeTicks'] / 1e7
             for ms in item.get('MediaStreams') or []:
@@ -214,7 +219,20 @@ class Jellyfin(object):
                     break
         except (Failed, ValueError, TypeError):
             pass
-        return fps, length
+        return fps, length, series
+
+    def episodes(self, series_id, item_id):
+        """The series' episodes in order, as ids (the specials only if the
+        item is one of them)"""
+        try:
+            found = self.request('/Shows/%s/Episodes?%s' % (urllib.parse.quote(series_id),
+                urllib.parse.urlencode({'UserId': self.user_id, 'IsMissing': 'false',
+                    'EnableImages': 'false', 'EnableUserData': 'false'})))['Items']
+        except (Failed, ValueError, TypeError, KeyError):
+            return []
+        found = [e for e in found if e.get('LocationType') != 'Virtual']
+        special = any(e['Id'] == item_id and e.get('ParentIndexNumber') == 0 for e in found)
+        return [e['Id'] for e in found if special or e.get('ParentIndexNumber') != 0]
 
     def stream_url(self, item_id, max_width, max_height, start=0):
         self.sign_in()
@@ -405,6 +423,7 @@ class Session(object):
         self.read = 0                       # frames read from the player
         self.served = 0                     # and written into PiTV's buffers
         self.paused = False
+        self.episodes = []                  # the series' episodes, if an episode is playing
         self.keys = []                      # Jellyfin ids; key n is keys[n - 1]
         self.delay = 0.0
         self.ending = False         # the item has ended: send 'E' when no write is under way
@@ -511,20 +530,30 @@ class Session(object):
             return
         try:
             self.item = self.item_id(ref)
-            self.source_fps, self.length = self.server().video_info(self.item)
         except Failed as e:
             self.tell(str(e))
             self.end_item()
             return
+        self.episodes = []
+        self.play_item(self.item)
+
+    def play_item(self, item_id, episode=False):
+        """Plays an item from its start: one PiTV asked for, or (episode)
+        the next episode or the one before"""
+        self.item = item_id
+        self.source_fps, self.length, series = self.server().video_info(item_id)
+        if series and not episode:
+            self.episodes = self.server().episodes(series, item_id)
         self.paused = False
         if not self.start_player(0.0):
             return
         p = self.player
+        ref = item_id
         logger.info('Playing %s (%s fps, %s s; shown at %.3f fps%s), %s', ref, self.source_fps or '?',
             self.length and int(self.length) or '?', float(p.fps),
             ', %.2f%% faster' % ((p.speed - 1) * 100) if p.speed != 1.0 else '',
             'with sound' if self.sound else 'without sound (PiAudio not running)')
-        if not self.sound:
+        if not self.sound and not episode:
             self.tell('No sound: start PiAudio on the Amiga for it')
 
     def start_player(self, start):
@@ -589,9 +618,23 @@ class Session(object):
         else:
             self.start_player(to)
 
+    def episode(self, step):
+        """Plays the next episode (step 1) or the one before (-1)"""
+        if not self.item or self.item not in self.episodes or (not self.player and not self.paused):
+            return
+        n = self.episodes.index(self.item) + step
+        if 0 <= n < len(self.episodes):
+            logger.info('Episode %d of %d', n + 1, len(self.episodes))
+            self.stop()
+            self.play_item(self.episodes[n], episode=True)
+
     def where(self):
         state = 1 if self.paused else 2 if self.player and not self.served else 0
-        self.send(b'O', struct.pack('>IIB', int(self.position()), int(self.length or 0), state))
+        flags = 0
+        if self.item in self.episodes:
+            n = self.episodes.index(self.item)
+            flags = (1 if n > 0 else 0) | (2 if n < len(self.episodes) - 1 else 0)
+        self.send(b'O', struct.pack('>IIBB', int(self.position()), int(self.length or 0), state, flags))
 
     def process_msg_data(self, data):
         while len(data) >= 2:
@@ -629,6 +672,8 @@ class Session(object):
             self.jump(how, value)
         elif kind == b'W':
             self.where()
+        elif kind == b'V' and payload:
+            self.episode(1 if payload[0] == 1 else -1)
         elif kind == b'F' and payload and self.buffers and payload[0] < len(self.buffers):
             self.wanted = payload[0]
             self.stats.request()
