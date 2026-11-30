@@ -28,8 +28,10 @@
  *
  * Calls from the player only change the decoder's state and wake the
  * worker process, which does the work and talks to a314.device. Both work
- * under Forbid() while they touch the shared state. One decoder can be
- * allocated at a time (the Pi plays one stream).
+ * under Forbid() while they touch the shared state. Only the worker uses
+ * ahi.device, and it opens and closes it outside Forbid(), as that may
+ * load it from disk. One decoder can be allocated at a time (the Pi plays
+ * one stream).
  *
  * Kickstart 1.3 or later.
  */
@@ -132,6 +134,7 @@ struct AHIRequest
 #define WORKER_PRI	5
 #define WORKER_STACK	4096
 #define OPEN_TIMEOUT	5		/* seconds */
+#define FREE_TIMEOUT	10		/* ticks of 0.1 s: how long freeing waits for STOPPED */
 
 /* Worker signals, given to its ports before it runs */
 #define SIGB_CMD	30		/* the player changed something (no port) */
@@ -179,9 +182,10 @@ struct Decoder
 
 	/* Connection and ring */
 	BOOL connected, connecting, closing;
+	BOOL free_wait;			/* being freed: waiting for STOPPED (see start_free) */
 	struct CtlMsg *ctl;
 	UBYTE generation;
-	UWORD timeout;
+	UWORD timeout;			/* while connecting or free_wait */
 	ULONG ring;			/* A314 address */
 	ULONG wpos;			/* where the next byte goes */
 	ULONG used;			/* in the ring, not yet taken */
@@ -699,7 +703,7 @@ static void handle_line(struct Decoder *d, const UBYTE *p, const UBYTE *end)
 		ULONG i = get_num(rest, end);
 		while (rest < end && *rest != ' ')
 			rest++;
-		if (!d->stop_pending && rest < end)
+		if (!d->stop_pending && !d->free_wait && rest < end)
 			ahi_play(d, i, get_num(rest + 1, end));
 	}
 	else if (starts_with(p, end, "DRY", &rest))
@@ -712,8 +716,30 @@ static void handle_line(struct Decoder *d, const UBYTE *p, const UBYTE *end)
 		d->stop_pending = FALSE;
 		d->wpos = d->used = d->unsent = 0;
 		d->dry = FALSE;
+		if (d->free_wait)
+		{
+			/* The Pi answers lines in order, so it has finished with
+			   everything sent before the STOP, and after a STOP it
+			   writes nothing into the slots until it is given new
+			   data: they can be freed (once the socket is reset) */
+			d->free_wait = FALSE;
+			d->closing = TRUE;
+			d->connected = FALSE;
+			reset_socket(d);
+		}
 	}
 	/* PIPE and ERR are only informative */
+}
+
+static void send_stop(struct Decoder *d)
+{
+	d->want_stop = FALSE;
+	d->stop_pending = TRUE;
+	d->play_sent = FALSE;
+	/* Stop at once; the Pi takes all the slots as free again */
+	if (d->use_ahi)
+		ahi_abort(d);
+	send_line(d, put_str((char *)d->out_buf, "STOP"));
 }
 
 /* Sends the next line to the Pi, if a314.device has taken the last one */
@@ -725,6 +751,13 @@ static void send_next(struct Decoder *d)
 	if (!d->connected || d->write_pending || d->closing)
 		return;
 
+	if (d->free_wait)
+	{
+		/* Being freed: nothing but the STOP */
+		if (d->want_stop)
+			send_stop(d);
+		return;
+	}
 	if (!d->ring_sent)
 	{
 		p = put_num(put_str(p, "RING "), d->ring);
@@ -749,13 +782,7 @@ static void send_next(struct Decoder *d)
 	}
 	if (d->want_stop)
 	{
-		d->want_stop = FALSE;
-		d->stop_pending = TRUE;
-		d->play_sent = FALSE;
-		/* Stop at once; the Pi takes all the slots as free again */
-		if (d->use_ahi)
-			ahi_abort(d);
-		send_line(d, put_str(p, "STOP"));
+		send_stop(d);
 		return;
 	}
 	if (d->free_dirty && !d->stop_pending)
@@ -816,22 +843,21 @@ static void start_timer(struct MhiBase *base)
 	}
 }
 
-/* Answers the CtlMsg once a314.device has returned everything */
-static void check_done(struct Decoder *d)
+/* Once a314.device has returned everything after a disconnect (a free,
+   or an allocation that failed), returns the CtlMsg, which the worker
+   answers after closing AHI, outside Forbid() */
+static struct CtlMsg *check_done(struct Decoder *d)
 {
-	if (!d->ctl || d->read_pending || d->write_pending || d->reset_pending)
-		return;
-	if (d->closing || !d->connected)
-	{
-		if (d->ctl->alloc && d->use_ahi)
-			ahi_close(d);
-		d->ctl->ok = d->ctl->alloc ? FALSE : TRUE;
-		d->connected = d->connecting = d->closing = FALSE;
-	}
-	else
-		return;
-	ReplyMsg(&d->ctl->msg);
+	struct CtlMsg *cm = d->ctl;
+
+	if (!cm || d->read_pending || d->write_pending || d->reset_pending)
+		return NULL;
+	if (!d->closing && d->connected)
+		return NULL;
+	cm->ok = cm->alloc ? FALSE : TRUE;
+	d->connected = d->connecting = d->closing = FALSE;
 	d->ctl = NULL;
+	return cm;
 }
 
 static void handle_a314_reply(struct Decoder *d, struct A314_IORequest *ior)
@@ -869,6 +895,7 @@ static void handle_a314_reply(struct Decoder *d, struct A314_IORequest *ior)
 			   stopped */
 			d->closing = TRUE;
 			d->connected = FALSE;
+			d->free_wait = FALSE;	/* gone: it writes nothing more */
 			d->status = MHIF_STOPPED;
 			if (d->use_ahi)
 				ahi_abort(d);
@@ -891,21 +918,10 @@ static void handle_a314_reply(struct Decoder *d, struct A314_IORequest *ior)
 
 static void start_alloc(struct MhiBase *base, struct Decoder *d, struct CtlMsg *cm)
 {
-	/* AHI if asked for, or (AUTO) if it is installed */
-	d->use_ahi = FALSE;
 	d->out_sent = FALSE;
-	if (base->cfg_output != OUT_PIAUDIO)
-	{
-		if (!ahi_open(base, d) && base->cfg_output == OUT_AHI)
-		{
-			cm->ok = FALSE;		/* AHI asked for, and not there */
-			ReplyMsg(&cm->msg);
-			return;
-		}
-	}
 	d->ctl = cm;
 	cm->ok = TRUE;
-	d->connected = d->closing = FALSE;
+	d->connected = d->closing = d->free_wait = FALSE;
 	d->connecting = TRUE;
 	d->ring_sent = d->stop_pending = d->dry = FALSE;
 	d->wpos = d->used = d->unsent = 0;
@@ -918,9 +934,20 @@ static void start_alloc(struct MhiBase *base, struct Decoder *d, struct CtlMsg *
 
 static void start_free(struct Decoder *d, struct CtlMsg *cm)
 {
-	if (d->use_ahi)
-		ahi_close(d);
 	d->ctl = cm;
+	if (d->use_ahi && d->connected)
+	{
+		/* The Pi may still be writing audio into the slots, answering a
+		   FREE or POLL sent before: stop AHI now, but disconnect (and
+		   free the slots) only once the Pi has answered a STOP. A STOP
+		   already on its way does as well. */
+		ahi_abort(d);
+		d->free_wait = TRUE;
+		if (!d->stop_pending)
+			d->want_stop = TRUE;
+		d->timeout = FREE_TIMEOUT;
+		return;
+	}
 	d->closing = TRUE;
 	if (d->connected || d->connecting)
 		reset_socket(d);
@@ -930,6 +957,18 @@ static void start_free(struct Decoder *d, struct CtlMsg *cm)
 static void tick(struct MhiBase *base)
 {
 	struct Decoder *d = &base->dec;
+	if (d->connected && !d->closing && d->free_wait && --d->timeout == 0)
+	{
+		/* No STOPPED: the Pi might yet write into the slots, so they are
+		   left allocated (lost) rather than freed under it */
+		d->slots = NULL;
+		d->slots_a314 = INVALID_A314_ADDRESS;
+		d->free_wait = FALSE;
+		d->closing = TRUE;
+		d->connected = FALSE;
+		reset_socket(d);
+		return;
+	}
 	if (d->connected && !d->closing)
 	{
 		if (d->play_sent || d->used || d->stop_pending)
@@ -971,27 +1010,39 @@ void worker_run()
 	{
 		ULONG sigs = Wait((1UL << SIGB_CMD) | (1UL << SIGB_CTL) | (1UL << SIGB_A314) |
 			(1UL << SIGB_TIMER) | (1UL << SIGB_AHI));
+		struct CtlMsg *done;
 
-		if (sigs & (1UL << SIGB_CTL))
-			read_config(base);
-		Forbid();
 		if (sigs & (1UL << SIGB_CTL))
 			while ((msg = GetMsg(&base->ctl_port)))
 			{
 				struct CtlMsg *cm = (struct CtlMsg *)msg;
 				if (cm->alloc)
 				{
-					if (base->timer_open)
-						start_alloc(base, d, cm);
-					else
+					/* Not under Forbid(): GetVar() and OpenDevice()
+					   may load from disk. AHI if asked for, or (AUTO)
+					   if it is installed. */
+					read_config(base);
+					d->use_ahi = FALSE;
+					if (!base->timer_open ||
+						(base->cfg_output != OUT_PIAUDIO && !ahi_open(base, d) &&
+						base->cfg_output == OUT_AHI))
 					{
-						cm->ok = FALSE;
+						cm->ok = FALSE;	/* no timer, or AHI asked for and not there */
 						ReplyMsg(msg);
+						continue;
 					}
+					Forbid();
+					start_alloc(base, d, cm);
+					Permit();
 				}
 				else
+				{
+					Forbid();
 					start_free(d, cm);
+					Permit();
+				}
 			}
+		Forbid();
 		if (sigs & (1UL << SIGB_A314))
 			while ((msg = GetMsg(&base->a314_port)))
 				handle_a314_reply(d, (struct A314_IORequest *)msg);
@@ -1005,13 +1056,22 @@ void worker_run()
 		}
 		fill_ring(d);
 		send_next(d);
-		check_done(d);
+		done = check_done(d);
 		Permit();
+		if (done)
+		{
+			/* Disconnected: AHI and the slots (if not lost, see tick())
+			   go, then the player gets its answer */
+			if (d->use_ahi)
+				ahi_close(d);
+			ReplyMsg(&done->msg);
+		}
 	}
 }
 
 /* ---------------------------------------------------------------------- */
 /* MHI functions (called by the player)                                   */
+/* A NULL decoder (from an MHIAllocDecoder() that failed) is ignored.     */
 
 static void wake_worker(struct MhiBase *base)
 {
@@ -1109,7 +1169,7 @@ static BOOL queue_buffer(__reg("a6") struct MhiBase *base, __reg("a3") struct De
 {
 	struct QNode *q;
 
-	if (!buffer || !size || !(q = AllocMem(sizeof(struct QNode), MEMF_PUBLIC)))
+	if (!d || !buffer || !size || !(q = AllocMem(sizeof(struct QNode), MEMF_PUBLIC)))
 		return FALSE;
 	q->buffer = buffer;
 	q->size = size;
@@ -1134,6 +1194,8 @@ static APTR get_empty(__reg("a6") struct MhiBase *base, __reg("a3") struct Decod
 	struct QNode *q;
 	APTR buffer = NULL;
 
+	if (!d)
+		return NULL;
 	Forbid();
 	q = (struct QNode *)RemHead((struct List *)&d->empty);
 	Permit();
@@ -1148,11 +1210,15 @@ static APTR get_empty(__reg("a6") struct MhiBase *base, __reg("a3") struct Decod
 /* ULONG, so that all of d0 is set (players may test all of it) */
 static ULONG get_status(__reg("a6") struct MhiBase *base, __reg("a3") struct Decoder *d)
 {
+	if (!d)
+		return MHIF_STOPPED;
 	return d->status;
 }
 
 static void play(__reg("a6") struct MhiBase *base, __reg("a3") struct Decoder *d)
 {
+	if (!d)
+		return;
 	Forbid();
 	if (d->connected)
 	{
@@ -1182,6 +1248,8 @@ static void play(__reg("a6") struct MhiBase *base, __reg("a3") struct Decoder *d
    written for it */
 static void pause(__reg("a6") struct MhiBase *base, __reg("a3") struct Decoder *d)
 {
+	if (!d)
+		return;
 	if (d->status == MHIF_PAUSED)
 	{
 		play(base, d);
@@ -1205,6 +1273,8 @@ static void stop(__reg("a6") struct MhiBase *base, __reg("a3") struct Decoder *d
 {
 	struct Node *n;
 
+	if (!d)
+		return;
 	Forbid();
 	while ((n = RemHead((struct List *)&d->queue)))
 		FreeMem(n, sizeof(struct QNode));
