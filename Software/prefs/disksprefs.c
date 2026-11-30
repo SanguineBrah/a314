@@ -1103,14 +1103,16 @@ static void usb_eject(int n)
 		if (!gui_ask(gui, text, "Eject|Cancel"))
 			return;
 	}
-	if (send_packet(port, ACTION_USB_EJECT, 0, &res2))
+	/* Arg1 says the user agreed to eject with files open (L:a314usb
+	   refuses otherwise, and an older handler ignores it) */
+	if (send_packet(port, ACTION_USB_EJECT, usb_in_use[n] ? DOSTRUE : DOSFALSE, &res2))
 	{
 		sprintf(text, "%s can be pulled out of the Pi now", usb_name[n]);
 		set_msg(text);
 	}
 	else if (res2 == ERROR_OBJECT_IN_USE)
 	{
-		sprintf(text, "%s is in use on the Pi, and was not ejected", usb_name[n]);
+		sprintf(text, "%s is in use, and was not ejected", usb_name[n]);
 		set_msg(text);
 	}
 	else
