@@ -88,9 +88,10 @@ static char start_choice[UNITS][NAME_LEN + 1];	/* as when the editor started */
 static BOOL quit = FALSE;
 
 /* The choices of each unit's cycle gadget: automatic, the ports, and a
-   chosen port that isn't plugged in */
+   chosen port that isn't plugged in (MAX_PORTS + 2), and in labels the
+   NULL that ends the list (+ 3) */
 static char labels_text[UNITS][MAX_PORTS + 2][DESC_LEN + 24];
-static const char *labels[UNITS][MAX_PORTS + 2];
+static const char *labels[UNITS][MAX_PORTS + 3];
 static int nlabels[UNITS];
 
 static const struct GuiItem items[] =
@@ -158,7 +159,20 @@ static BOOL write_var(const char *dir, int unit, const char *value)
 {
 	char path[64];
 	BPTR fh, lock;
-	LONG n = strlen(value);
+	LONG n;
+
+	/* On Workbench 1.3 the archive is a directory (SYS:Prefs/Env-Archive/),
+	   which may not be there yet. Assigns such as ENVARC: are left alone. */
+	n = strlen(dir);
+	if (n > 1 && dir[n - 1] == '/' && n < (LONG)sizeof(path))
+	{
+		strcpy(path, dir);
+		path[n - 1] = '\0';
+		lock = CreateDir((STRPTR)path);	/* fails harmlessly if it exists */
+		if (lock)
+			UnLock(lock);
+	}
+	n = strlen(value);
 
 	sprintf(path, "%sA314", dir);
 	lock = CreateDir((STRPTR)path);	/* fails harmlessly if it exists */

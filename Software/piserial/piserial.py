@@ -19,7 +19,8 @@
 # Amiga -> Pi commands:
 #   PORTS                   list the ports
 #   OPEN <port> <baud> <bits> <parity> <stop> <handshake> <window>
-#                           open a port ('auto': the first free one).
+#                           open a port ('auto': the first free one that
+#                           opens).
 #                           parity: n, e, o, m or s; handshake: none, rts
 #                           or xon. <window> is how much data the Amiga
 #                           can take before it gives more CREDIT.
@@ -133,6 +134,16 @@ class Settings(object):
         # baud rate isn't one Linux knows.
         if not 50 <= self.baud <= MAX_BAUD:
             raise KeyError(self.baud)
+        try:
+            self.set_attributes(fd)
+        except termios.error as e:
+            # termios.error isn't an OSError, so it is turned into one for
+            # the callers (a port being unplugged just then gives it).
+            raise OSError(*e.args)
+        if not hasattr(termios, 'B%d' % self.baud):
+            self.set_other_baud(fd)
+
+    def set_attributes(self, fd):
         speed = getattr(termios, 'B%d' % self.baud, termios.B38400)
         iflag, oflag, cflag, lflag, ispeed, ospeed, cc = termios.tcgetattr(fd)
         iflag = termios.IGNBRK if self.parity == 'n' else termios.IGNBRK | termios.INPCK
@@ -156,8 +167,6 @@ class Settings(object):
         cc[termios.VTIME] = 0
         termios.tcsetattr(fd, termios.TCSANOW,
             [iflag, oflag, cflag, lflag, speed, speed, cc])
-        if not hasattr(termios, 'B%d' % self.baud):
-            self.set_other_baud(fd)
 
     def set_other_baud(self, fd):
         t = list(struct.unpack(TERMIOS2, fcntl.ioctl(fd, TCGETS2, bytes(44))))
@@ -235,31 +244,41 @@ class Port(object):
             self.send_line('ERR %d %s is in use' % (ERR_BUSY, name))
             return
         if name == 'auto':
-            free = [n for n in find_ports() if n not in self.service.names_in_use()]
-            if not free:
+            # The first free port that opens: another Linux program may be
+            # using one, and then the next one is tried.
+            names = [n for n in find_ports() if n not in self.service.names_in_use()]
+            if not names:
                 self.send_line('ERR %d no free serial port' % ERR_NO_PORT)
                 return
-            name = free[0]
-        self.name, self.settings = name, settings
-        try:
-            self.open_device()
-        except FileNotFoundError:
+        else:
+            names = [name]
+        self.settings = settings
+        for name in names:
+            self.name = name
+            error = self.try_open()
+            if not error:
+                break
+        if error:
             self.name = None
-            self.send_line('ERR %d no port %s' % (ERR_NO_PORT, name))
-            return
-        except KeyError:
-            self.name = None
-            self.send_line('ERR %d baud rate %d not supported' % (ERR_BAUD, settings.baud))
-            return
-        except OSError as e:
-            self.name = None
-            code = ERR_BUSY if e.errno in (errno.EBUSY, errno.EACCES, errno.EPERM) else ERR_PARAM
-            self.send_line('ERR %d %s: %s' % (code, name, e.strerror))
+            self.send_line(error)
             return
         self.credit = max(0, window)
         logger.info('Unit opened %s', name)
         self.send_line('OPENED ' + name)
         self.poll()
+
+    def try_open(self):
+        # Opens self.name. Returns None, or the ERR reply if it failed.
+        try:
+            self.open_device()
+        except FileNotFoundError:
+            return 'ERR %d no port %s' % (ERR_NO_PORT, self.name)
+        except KeyError:
+            return 'ERR %d baud rate %d not supported' % (ERR_BAUD, self.settings.baud)
+        except OSError as e:
+            code = ERR_BUSY if e.errno in (errno.EBUSY, errno.EACCES, errno.EPERM) else ERR_PARAM
+            return 'ERR %d %s: %s' % (code, self.name, e.strerror)
+        return None
 
     def set(self, words):
         try:
@@ -315,8 +334,10 @@ class Port(object):
             self.credit += int(args[0])
             self.flush_rx()
         elif cmd == 'BREAK' and len(args) == 1 and args[0].isdigit():
-            # After the data sent before it, and before the data after it
-            if not self.break_waiting:
+            # After the data sent before it, and before the data after it.
+            # There is nothing to send a break to while the port is
+            # unplugged. (The Amiga doesn't wait for a reply.)
+            if self.fd is not None and not self.break_waiting:
                 self.break_waiting = max(1, min(int(args[0]), 2000000))
                 self.break_after = len(self.tx)
                 self.start_break()
@@ -337,8 +358,13 @@ class Port(object):
             self.send_line('SENT %d' % len(payload))
             return
         if len(self.tx) + len(payload) > TX_WINDOW:
-            logger.error('The Amiga sent more than TX_WINDOW bytes, dropping some')
-            payload = payload[:TX_WINDOW - len(self.tx)]
+            # Reported as sent, so that the Amiga's count of data in
+            # flight still goes back to 0
+            keep = max(0, TX_WINDOW - len(self.tx))
+            logger.warning('The Amiga sent more than TX_WINDOW bytes, dropping %d',
+                len(payload) - keep)
+            self.send_line('SENT %d' % (len(payload) - keep))
+            payload = payload[:keep]
         self.tx += payload
         self.write_some()
 

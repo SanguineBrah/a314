@@ -460,8 +460,10 @@ static void serve_reads(struct SerUnit *u)
 		UBYTE *dst = (UBYTE *)ior->io_Data;
 		BOOL eof = FALSE;
 		UBYTE *term = (UBYTE *)&u->params.term_array;
-		/* EOF mode can be set in the request itself */
-		BOOL eof_mode = (((struct IOExtSer *)ior)->io_SerFlags & SERF_EOFMODE) != 0;
+		/* EOF mode is set with SDCMD_SETPARAMS or in the request itself,
+		   as with serial.device */
+		BOOL eof_mode = ((u->params.ser_flags | ((struct IOExtSer *)ior)->io_SerFlags) &
+			SERF_EOFMODE) != 0;
 		/* A length of -1 reads up to and including a NUL */
 		BOOL to_nul = ior->io_Length == (ULONG)-1;
 
@@ -610,7 +612,7 @@ static void send_next(struct SerUnit *u)
 		{
 			UBYTE c = src[i++];
 			*p++ = c;
-			if (ior->io_SerFlags & SERF_EOFMODE)
+			if ((u->params.ser_flags | ior->io_SerFlags) & SERF_EOFMODE)
 			{
 				/* In EOF mode a write ends after a terminator */
 				UBYTE *term = (UBYTE *)&u->params.term_array;
@@ -655,7 +657,8 @@ static void send_next(struct SerUnit *u)
 	}
 }
 
-/* A reply line from the Pi */
+/* A reply line from the Pi. BACK, and PORT and END (for Prefs), are
+   ignored on purpose. */
 static void handle_line(struct SerUnit *u, const UBYTE *p, const UBYTE *end)
 {
 	const UBYTE *rest;
@@ -732,21 +735,19 @@ static void handle_packet(struct SerUnit *u)
 }
 
 /* A unit that is closing is done when a314.device has given back all its
-   requests. */
+   requests. Close() makes a unit U_CLOSING before the worker has its
+   message (u->ctl), and then the unit has to wait for start_close(). */
 static void check_closed(struct SerUnit *u)
 {
-	if (u->state != U_CLOSING || u->read_pending || u->write_pending || u->reset_pending)
+	if (u->state != U_CLOSING || !u->ctl || u->read_pending || u->write_pending || u->reset_pending)
 		return;
 	if (u->ring)
 		FreeMem(u->ring, u->ring_size);
 	u->ring = NULL;
 	u->ring_count = 0;
 	u->state = U_CLOSED;
-	if (u->ctl)
-	{
-		ReplyMsg(&u->ctl->msg);
-		u->ctl = NULL;
-	}
+	ReplyMsg(&u->ctl->msg);
+	u->ctl = NULL;
 }
 
 static void handle_a314_reply(struct A314_IORequest *ior)
@@ -851,6 +852,8 @@ static void handle_request(struct IOExtSer *ior)
 		break;
 
 	case CMD_WRITE:
+		/* The length to write is kept in io_Offset, which serial.device
+		   doesn't use, as io_Length can be -1 (up to a NUL) */
 		ior->IOSer.io_Offset = ior->IOSer.io_Length == (ULONG)-1 ?
 			str_len((char *)ior->IOSer.io_Data) : ior->IOSer.io_Length;
 		if (ior->IOSer.io_Offset == 0)
@@ -1041,7 +1044,6 @@ void worker_run()
 	/* No "insert volume" requesters if ENV: isn't there */
 	me->pr_WindowPtr = (APTR)-1;
 
-	dev->timer_req.tr_node.io_Message.mn_ReplyPort = NULL;
 	{
 		static struct MsgPort timer_port;
 		init_port(&timer_port, SIGB_TIMER);
@@ -1124,8 +1126,11 @@ static void begin_io(__reg("a6") struct SerialDevice *dev, __reg("a1") struct IO
 	{
 	case SDCMD_QUERY:
 		ior->IOSer.io_Actual = u->ring_count;
+		/* The worker changes status too, so this has to be done in one go */
+		Forbid();
 		ior->io_Status = u->status;
 		u->status &= ~(IO_STATF_WROTEBREAK | IO_STATF_READBREAK);	/* reported once */
+		Permit();
 		break;
 
 	case CMD_READ:
@@ -1234,8 +1239,13 @@ static BPTR close(__reg("a6") struct SerialDevice *dev, __reg("a1") struct IOExt
 {
 	struct SerUnit *u = (struct SerUnit *)ior->IOSer.io_Unit;
 
+	/* Exec calls this under Forbid(), so a shared Open() can't come
+	   between the last close and the unit becoming U_CLOSING. */
 	if (u && --u->open_count == 0)
+	{
+		u->state = U_CLOSING;
 		ask_worker(dev, ior, FALSE);
+	}
 	ior->IOSer.io_Unit = (struct Unit *)-1;
 	ior->IOSer.io_Device = (struct Device *)-1;
 	dev->lib.lib_OpenCnt--;
