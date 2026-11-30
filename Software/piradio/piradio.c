@@ -843,8 +843,8 @@ void handle_char(char c, UWORD qual)
 /* The panel uses only IDCMP_RAWKEY: before V36, a window that also asks
    for IDCMP_VANILLAKEY never hears the cursor, function or Help keys. Other
    keys are translated here with the user's keymap. The window (a314gui)
-   instead passes characters to handle_char() without their qualifiers,
-   and only the keys that are no characters come here. */
+   instead passes characters to handle_char() with their qualifiers, and
+   only the keys that are no characters come here. */
 void handle_rawkey(UWORD code, UWORD qual, APTR prev)
 {
 	LONG steps = qual & ALT ? 100 : qual & SHIFT ? 10 : 1;

@@ -530,7 +530,8 @@ static void handle(void)
 				quit = TRUE;
 			break;
 		case GUI_EV_KEY:
-			handle_char((char)ev.value, 0);
+			/* a314gui gives the character and its qualifiers */
+			handle_char((char)ev.value, (UWORD)(ev.value >> 16));
 			break;
 		case GUI_EV_RAWKEY:
 			handle_rawkey((UWORD)ev.value, (UWORD)(ev.value >> 16), NULL);
