@@ -10,9 +10,11 @@
 #  - layout constants, so that the C code draws its dynamic parts (needle,
 #    scale, digits, pointers) exactly where the artwork expects them.
 #
-# Everything is drawn procedurally with ordered dithering. Hires PAL pixels are
-# roughly twice as tall as they are wide, which is why horizontal radii are
-# about twice the vertical ones throughout.
+# Everything is drawn procedurally, the shading with ordered dithering; the
+# small parts (lamp lenses, screw heads) are plain pixel art, as dithering
+# looks like noise at that size. Hires PAL pixels are roughly twice as tall
+# as they are wide, which is why horizontal radii are about twice the
+# vertical ones throughout.
 
 import math
 import os

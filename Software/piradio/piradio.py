@@ -73,6 +73,7 @@ MAX_REGIONS = 10
 MAX_GAINS = 40
 MAX_ACTIVE = 200
 MODES = ('wbfm', 'fm', 'am', 'usb', 'lsb', 'raw')
+SQL_MAX = 200                   # the Amiga's squelch slider goes up to this
 
 RETUNE_DELAY = 0.5              # quiet time after the last change before
                                 # rtl_fm is started again
@@ -115,15 +116,22 @@ DEFAULT_BAND = {'short': 'FM', 'name': 'FM Broadcast', 'lo': 87500000,
     'hi': 108000000, 'step': 100000, 'mode': 'wbfm'}
 
 
+def clean(text):
+    # A name from the configuration on one line, with single spaces: a
+    # newline would end the line sent to the Amiga, and a tab would not
+    # separate words there.
+    return ' '.join(str(text).split())
+
+
 class Band(object):
     def __init__(self, d):
-        self.short = str(d.get('short', '?'))[:6].replace(' ', '_')
-        self.name = str(d.get('name', self.short))[:30]
+        self.short = clean(d.get('short', '?'))[:6].replace(' ', '_') or '?'
+        self.name = clean(d.get('name', self.short))[:30] or self.short
         self.lo = int(d['lo'])
         self.hi = int(d['hi'])
         self.step = int(d.get('step', 25000))
         self.mode = str(d.get('mode', 'fm'))
-        self.squelch = int(d.get('squelch', 0))
+        self.squelch = max(0, min(SQL_MAX, int(d.get('squelch', 0))))
         self.args = [str(a) for a in d.get('args', [])]
         if not (0 < self.lo < self.hi <= 2000000000) or self.step < 1:
             raise ValueError('bad lo, hi or step')
@@ -201,7 +209,7 @@ def load_config():
     for name, band_list in list(regions.items())[:MAX_REGIONS]:
         bands = read_bands(str(name), band_list)
         if bands:
-            cfg['regions'].append((str(name)[:30], bands))
+            cfg['regions'].append((clean(name)[:30] or 'Custom', bands))
     if not cfg['regions']:
         cfg['regions'] = [('Default', [Band(DEFAULT_BAND)])]
     return cfg
@@ -353,7 +361,7 @@ class Radio(object):
 
     @sql.setter
     def sql(self, level):
-        self.sqls[self.band] = max(0, min(999, level))
+        self.sqls[self.band] = max(0, min(SQL_MAX, level))
         self.state_changed = True
 
     def set_region(self, i, keep=True):
@@ -373,7 +381,8 @@ class Radio(object):
                 self.band = int(s['band']) if 0 <= int(s['band']) < n else 0
                 self.freqs = {int(k): self.bands[int(k)].snap(int(v))
                     for k, v in s['freqs'].items() if 0 <= int(k) < n}
-                self.sqls = {int(k): int(v) for k, v in s['sqls'].items() if 0 <= int(k) < n}
+                self.sqls = {int(k): max(0, min(SQL_MAX, int(v)))
+                    for k, v in s['sqls'].items() if 0 <= int(k) < n}
             except (TypeError, ValueError, KeyError, AttributeError) as e:
                 logger.warning('Ignoring the saved state of %s: %s', self.regions[i][0], e)
         self.activity = {}
@@ -844,7 +853,14 @@ class Radio(object):
         return fds
 
     def write_fds(self):
-        return [self.pipe] if self.pipe is not None and self.audio else []
+        # Only when write_audio() would write something: while it holds
+        # back audio after a start, the pipe being writable is no reason
+        # to wake up (the main loop would spin until the reserve is there).
+        if self.pipe is None or not self.audio:
+            return []
+        if self.prefilling and len(self.audio) < PREFILL:
+            return []
+        return [self.pipe]
 
     def handle_fd(self, fd):
         if self.fm and fd == self.fm.out:
@@ -892,6 +908,10 @@ class Radio(object):
         self.update_status(now)
 
 
+def first_word(line):
+    return line.split(b' ', 1)[0].rstrip(b'\n')
+
+
 class Service(object):
     def __init__(self):
         self.a314d = A314d(SERVICE_NAME)
@@ -905,10 +925,19 @@ class Service(object):
     def send(self, line):
         if self.stream_id is not None:
             data = line.encode('latin-1', 'replace')[:MAX_CHUNK - 1] + b'\n'
-            # Of the lines that give a state, only the latest is kept
-            word = data.split(b' ', 1)[0].rstrip(b'\n')
+            # Of the lines that give a state, only the latest is kept. An
+            # earlier one is dropped only if no list line came after it:
+            # the Amiga applies ACTCLR and ACT to the band of the ST line
+            # before them, so the order must not change.
+            word = first_word(data)
             if word in STATE_LINES:
-                self.outbuf = [l for l in self.outbuf if l.split(b' ', 1)[0].rstrip(b'\n') != word]
+                for i in range(len(self.outbuf) - 1, -1, -1):
+                    w = first_word(self.outbuf[i])
+                    if w == word:
+                        del self.outbuf[i]
+                        break
+                    if w not in STATE_LINES:
+                        break
             self.outbuf.append(data)
             del self.outbuf[:-MAX_QUEUED]
 

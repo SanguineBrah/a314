@@ -74,16 +74,20 @@ time.
 |---------------------|------------------------------------------------|
 | Cursor Left / Right | Tune one channel down/up (Shift: 10, Alt: 100) |
 | Cursor Up / Down    | Seek up/down                                   |
-| Space (Shift+Space) | Start scanning up (down), or stop              |
+| Space (Shift+Space) | Start scanning up (down, panel only), or stop  |
 | R                   | Sweep the band                                 |
 | F1 - F10            | Select band                                    |
 | 0-9 . Return        | Type a frequency in MHz, e.g. `121.5` Return   |
 | v / V               | Volume down/up                                 |
 | s / S               | Squelch down/up                                |
 | g / G, a            | RF gain down/up, automatic gain                |
-| Help or ?           | Show or hide the keyboard shortcuts            |
+| Help or ?           | Show or hide the keyboard shortcuts (panel)    |
 | W                   | Put the radio's screen behind the Workbench    |
 | Esc or Q            | Quit (Esc first cancels a frequency entry)     |
+
+In the window, Space always scans up (Shift+Space too) and there is no
+help screen. Closing the window while typing a frequency first cancels the
+entry, like Esc.
 
 ## Configuration
 

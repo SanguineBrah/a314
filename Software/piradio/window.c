@@ -80,6 +80,9 @@ static const struct GuiMenu menus[] =
 static struct Gui *gui = NULL;
 static struct RastPort *rp;
 static int dx, dy, dw, dh;		/* the dial's area */
+/* gui_area() gives the inside of an area's bevel, which starts this far
+   right of where the area's mouse positions are measured from */
+#define AREA_LEFT	2
 static int mx, my, mw, mh;		/* the meter's */
 
 /* The dial is drawn here first */
@@ -97,6 +100,8 @@ static char shown_bands[MAX_BANDS][32];
 static int nshown_bands = -1, nshown_regions = -1;
 
 static int shown_meter = -1;
+static char shown_status[64];
+static BOOL status_shown = FALSE;
 
 /* ---------------------------------------------------------------------- */
 /* The dial and the meter                                                 */
@@ -266,7 +271,13 @@ static void draw_dial(void)
 	struct Band *b = &bands[cur_band];
 	LONG step, minor, f;
 	int i, x;
+	/* Without the off-screen bitmap this is the window's RastPort, which
+	   a314gui draws with too: its font and draw mode are put back after */
+	struct TextFont *old_font = r->Font;
+	UBYTE old_mode = r->DrawMode;
 
+	if (font)
+		SetFont(r, font);
 	SetDrMd(r, JAM1);
 	dial_fill(r, 0, ox, oy, 0, 0, dw - 1, dh - 1);
 
@@ -307,6 +318,11 @@ static void draw_dial(void)
 
 	if (have_dial_bm)
 		BltBitMapRastPort(&dial_bm, 0, 0, rp, dx, dy, dw, dh, 0xC0);
+	else
+	{
+		SetFont(r, old_font);
+		SetDrMd(r, old_mode);
+	}
 }
 
 static void draw_meter(void)
@@ -379,7 +395,9 @@ static void show_station(void)
 	gui_set_text(gui, ID_STATION, buf);
 }
 
-/* What the tuner is doing, in place of the panel's lamps */
+/* What the tuner is doing, in place of the panel's lamps. It is worked
+   out on every level and lamp change, but the gadget is only set when the
+   text is different. */
 static void show_status(void)
 {
 	char buf[64];
@@ -398,6 +416,10 @@ static void show_status(void)
 		strcat(buf, ", scanning");
 	if (pipe_status == 0)
 		strcat(buf, ", no sound");
+	if (status_shown && strcmp(buf, shown_status) == 0)
+		return;
+	strcpy(shown_status, buf);
+	status_shown = TRUE;
 	gui_set_text(gui, ID_STATUS, buf);
 }
 
@@ -499,7 +521,13 @@ static void handle(void)
 		switch (ev.type)
 		{
 		case GUI_EV_CLOSE:
-			quit = TRUE;
+			/* Esc comes this way too: while a frequency is being typed it
+			   cancels that, as on the panel. So does the close gadget;
+			   a second click then quits. */
+			if (entry_len >= 0)
+				handle_char(27, 0);
+			else
+				quit = TRUE;
 			break;
 		case GUI_EV_KEY:
 			handle_char((char)ev.value, 0);
@@ -515,12 +543,20 @@ static void handle(void)
 			switch (ev.id)
 			{
 			case ID_DIAL:
-				tune_to(x_to_freq((int)(ev.value >> 16)));
+				tune_to(x_to_freq((int)(ev.value >> 16) - AREA_LEFT));
 				break;
+			/* A control the user moved shows what they chose. Only
+			   when that couldn't be done (e.g. while not connected),
+			   or was limited, is it set back to what it is. */
 			case ID_BAND:
 				select_band((int)ev.value);
+				if (cur_band != (int)ev.value)
+					changed |= CH_BANDS;
 				break;
 			case ID_REGION:
+				/* The Pi's answer shows the new region */
+				if ((int)ev.value != cur_region && !can_tune())
+					changed |= CH_BANDS;
 				select_region((int)ev.value);
 				break;
 			case ID_SEEK_DOWN:
@@ -537,17 +573,20 @@ static void handle(void)
 				break;
 			case ID_VOL:
 				set_vol((int)ev.value);
+				if (vol != (int)ev.value)
+					changed |= CH_VOL;
 				break;
 			case ID_SQL:
 				set_sql((int)ev.value * SQL_STEP);
+				if (sql != (int)ev.value * SQL_STEP)
+					changed |= CH_SQL;
 				break;
 			case ID_GAIN:
 				set_gain_index((int)ev.value);
+				if (gain_index() != (int)ev.value)
+					changed |= CH_GAIN;
 				break;
 			}
-			/* What couldn't be done (e.g. while not connected) is shown
-			   as it is again */
-			changed |= CH_BANDS | CH_VOL | CH_SQL | CH_GAIN;
 			break;
 		}
 	}
@@ -590,8 +629,9 @@ static void alloc_dial_bm(void)
 		}
 	InitRastPort(&dial_rp);
 	dial_rp.BitMap = &dial_bm;
-	if (font)
-		SetFont(&dial_rp, font);
+	/* draw_dial() sets topaz 8 if it could be opened; else the window's
+	   font is used, as a RastPort without a font can't draw text */
+	SetFont(&dial_rp, rp->Font);
 	have_dial_bm = TRUE;
 }
 
@@ -618,10 +658,9 @@ static BOOL open_window(void)
 	gui_area(gui, ID_DIAL, &dx, &dy, &dw, &dh);
 	gui_area(gui, ID_METER, &mx, &my, &mw, &mh);
 	alloc_dial_bm();
-	if (font && !have_dial_bm)
-		SetFont(rp, font);
 	gui_set_text(gui, ID_LEVEL_LABEL, "Level");
 	shown_meter = -1;
+	status_shown = FALSE;
 	nshown_bands = nshown_regions = -1;
 	changed = CH_ALL;
 	return TRUE;
