@@ -1340,7 +1340,7 @@ static BOOL play_window(UWORD key, char *ref)
 		while (gui_event(pw, &ev)) {
 			if (ev.type == GUI_EV_CLOSE)
 				choice = ID_P_CANCEL;
-			else if (ev.type == GUI_EV_KEY && (ev.value == 13 || ev.value == 10))
+			else if (ev.type == GUI_EV_KEY && ((ev.value & 0xff) == 13 || (ev.value & 0xff) == 10))
 				choice = about.resume ? ID_P_RESUME : ID_P_START;
 			else if (ev.type == GUI_EV_GADGET) {
 				if (ev.id == ID_P_AUDIO)
