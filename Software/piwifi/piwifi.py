@@ -63,7 +63,7 @@ logger.setLevel(logging.INFO)
 
 SERVICE_NAME = 'piwifi'
 
-ROLLBACK_SECONDS = 120      # NetworkManager undoes a change after this
+ROLLBACK_SECONDS = 180      # NetworkManager undoes a change after this
 CONNECT_SECONDS = 45        # how long nmcli may try to connect
 CHECK_SECONDS = 30          # how long to wait for internet access
 INTERNET_HOSTS = ['1.1.1.1', '8.8.8.8', '9.9.9.9']     # answered by any one
@@ -187,7 +187,7 @@ class WiFi(object):
         for line in out.split('\n'):
             f = split_terse(line)
             if len(f) == 2 and f[1] == '802-11-wireless':
-                out = run(['nmcli', '-g', '802-11-wireless.ssid', 'connection', 'show', f[0]])
+                out = run(['nmcli', '-g', '802-11-wireless.ssid', 'connection', 'show', 'uuid', f[0]])
                 result[f[0]] = split_terse(out.rstrip('\n'))[0]
         return result
 
@@ -234,8 +234,9 @@ class WiFi(object):
         name = ssid.encode('utf-8')
         if not 1 <= len(name) <= 32 or any(c < 32 for c in name):
             raise Failed('that is not a valid network name')
-        if password and not (8 <= len(password) <= 63 and password.isprintable()):
-            raise Failed('the password must be 8 to 63 characters')
+        # WPA passwords are 8 to 63 printable ASCII characters
+        if password and not (8 <= len(password) <= 63 and all(' ' <= c <= '~' for c in password)):
+            raise Failed('the password must be 8 to 63 characters, with no accented letters')
 
         dev = self.device()
         self.networks(rescan=False)         # for self.security
@@ -352,6 +353,10 @@ class WiFi(object):
         state, in_use, ip = self.device_state(self.device())
         if state == 'connecting':
             raise Failed('the Pi is connecting, try again in a moment')
+        # While the Pi is not connected, the network forgotten could be the
+        # one it would have reconnected to, leaving it with no network
+        if state != 'connected':
+            raise Failed('the Pi must be connected to another network to forget one')
         if in_use in uuids:
             raise Failed('%s is in use, connect to another network first' % ssid)
         for uuid in uuids:
@@ -387,9 +392,11 @@ class Service(object):
         state, signal, ip, ssid = self.wifi.status()
         return 'CUR %s %s %s %s' % (state, signal, ip, to_hex(ssid))
 
-    def network_lines(self):
+    def network_lines(self, rescan=True):
+        # After a connect or forget, NetworkManager often refuses a new
+        # scan for a moment, so the list from before is used then
         lines = ['NETS']
-        for signal, flags, security, ssid in self.wifi.networks(rescan=True):
+        for signal, flags, security, ssid in self.wifi.networks(rescan):
             lines.append('NET %s %s %s %s' % (signal, flags, security, to_hex(ssid)))
         return lines + ['END']
 
@@ -410,6 +417,7 @@ class Service(object):
         os.write(self.wake_w, b'x')
 
     def work(self, job, *args):
+        lines = []
         try:
             if job == 'STATUS':
                 lines = [self.status_line()]
@@ -420,21 +428,23 @@ class Service(object):
                 ssid, password = args
                 self.post(['BUSY Connecting to %s...' % ssid])
                 self.wifi.connect(ssid, password, lambda text: self.post(['BUSY ' + text]))
-                lines = self.network_lines() + [self.status_line(), 'DONE 1 Connected to ' + ssid]
+                lines = self.network_lines(rescan=False) + [self.status_line(), 'DONE 1 Connected to ' + ssid]
             elif job == 'FORGET':
                 self.wifi.forget(args[0])
-                lines = self.network_lines() + ['DONE 1 Forgot ' + args[0]]
+                lines = self.network_lines(rescan=False) + ['DONE 1 Forgot ' + args[0]]
         except Failed as e:
             lines = ['DONE 0 ' + sentence(str(e))]
             try:
                 lines.insert(0, self.status_line())
-            except Failed:
+            except Exception:
                 pass
         except Exception:
             logger.exception('Unexpected error')
             lines = ['DONE 0 Unexpected error, see journalctl -u a314d on the Pi']
-        lines.append('IDLE')
-        self.post(lines)
+        finally:
+            # Always tell the main thread this job is over, or no other
+            # request would ever run
+            self.post(lines + ['IDLE'])
 
     def handle_results(self):
         os.read(self.wake_r, 1024)
@@ -475,6 +485,7 @@ class Service(object):
                 # There is only one Amiga, so the old connection is dead
                 # (the Amiga was probably reset).
                 self.a314d.send_reset(self.stream_id)
+                self.jobs.clear()           # requests from before the reset
             logger.info('Amiga connected')
             self.a314d.send_connect_response(stream_id, 0)
             self.stream_id = stream_id

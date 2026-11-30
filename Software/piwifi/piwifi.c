@@ -322,6 +322,7 @@ static void send_pending(void)
 	memcpy(awbuf, sendq, n);
 	memmove(sendq, sendq + n, sendq_len - n);
 	sendq_len -= n;
+	memset(sendq + sendq_len, 0, n);	/* no password left behind */
 	start_a314_cmd(wmsg, A314_WRITE, (char *)awbuf, n);
 	pending_write = TRUE;
 }
@@ -434,6 +435,7 @@ static void handle_a314_port(void)
 		if (m == (struct Message *)wmsg)
 		{
 			pending_write = FALSE;
+			memset(awbuf, 0, sizeof(awbuf));	/* it may hold a password */
 			if (wmsg->a314_Request.io_Error != A314_WRITE_OK && connected)
 				lost = TRUE;
 		}
@@ -478,7 +480,7 @@ static void handle_a314_port(void)
 static void connect_pressed(void)
 {
 	char line[16 + 4 * SSID_LEN + 4 * PASS_LEN + 4], hex[2 * SSID_LEN + 1];
-	char q[SSID_LEN + 64];
+	char q[SSID_LEN + 32];		/* "Connect the Pi to <name>?" */
 	const char *ssid = gui_get_text(gui, ID_SSID), *pass;
 
 	if (!ssid[0])
@@ -491,7 +493,8 @@ static void connect_pressed(void)
 		set_msg("The network name is too long");
 		return;
 	}
-	sprintf(q, "Connect the Pi to %s?\nConnections to the Pi may be lost for a moment.", ssid);
+	/* One short line: Workbench 1.3's requester can't break lines */
+	sprintf(q, "Connect the Pi to %s?", ssid);
 	if (!gui_ask(gui, q, "Connect|Cancel"))
 		return;
 
@@ -504,14 +507,15 @@ static void connect_pressed(void)
 	}
 	send_line(line);
 
-	/* Don't leave the password on the screen */
+	/* Don't leave the password on the screen or in memory */
+	memset(line, 0, sizeof(line));
 	gui_set_text(gui, ID_PASS, "");
 }
 
 static void forget_pressed(void)
 {
 	char line[16 + 2 * SSID_LEN], hex[2 * SSID_LEN + 1];
-	char q[SSID_LEN + 64];
+	char q[SSID_LEN + 32];		/* "Forget <name> and its password?" */
 	const char *ssid = gui_get_text(gui, ID_SSID);
 
 	if (!ssid[0] || !ssid_hex(hex, sizeof(hex)))
@@ -519,7 +523,7 @@ static void forget_pressed(void)
 		set_msg("Choose a saved network from the list");
 		return;
 	}
-	sprintf(q, "Forget %s?\nIts password will be deleted from the Pi.", ssid);
+	sprintf(q, "Forget %s and its password?", ssid);
 	if (!gui_ask(gui, q, "Forget|Cancel"))
 		return;
 	sprintf(line, "FORGET %s", hex);

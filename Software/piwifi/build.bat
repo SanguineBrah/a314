@@ -1,1 +1,1 @@
-vc piwifi.c -lamiga -o WiFi
+vc piwifi.c ../prefs/a314gui.c -lamiga -o WiFi
