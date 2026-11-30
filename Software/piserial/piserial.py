@@ -16,6 +16,16 @@
 #   'D' + bytes             serial data
 #   'C' + text              a command or reply (one per packet)
 #
+# The service only ever answers: nothing is sent to the Amiga except in
+# reply to a packet from it, so that nothing arrives while a program such
+# as WHDLoad has taken over the Amiga. Data from the port, the modem lines,
+# the port being unplugged, and how much of the Amiga's data has been
+# written all wait here until the Amiga asks with POLL. The device polls
+# once a second while a unit is open (for the modem lines), and more often
+# while a program wants data: when a read has to wait, and while it waits
+# (straight away after an answer that brought data, otherwise every 40 ms);
+# also after SDCMD_QUERY, and while its data is being written.
+#
 # Amiga -> Pi commands:
 #   PORTS                   list the ports
 #   OPEN <port> <baud> <bits> <parity> <stop> <handshake> <window>
@@ -24,10 +34,12 @@
 #                           parity: n, e, o, m or s; handshake: none, rts
 #                           or xon. <window> is how much data the Amiga
 #                           can take before it gives more CREDIT.
+#                           OPENED is followed by the answer to a POLL.
 #   SET <baud> <bits> <parity> <stop> <handshake>   change the settings
 #   CREDIT <n>              the Amiga has read n more bytes
 #   BREAK <microseconds>    send a break
 #   CLEAR                   throw away data received but not yet sent
+#   POLL                    send what is waiting (see below)
 #
 # Pi -> Amiga replies:
 #   PORT <free> <port> <description>, then END   the port list
@@ -36,14 +48,20 @@
 #   ERR <code> <text>       OPEN or SET failed; code is a serial.device
 #                           error (1 busy, 2 baud rate, 5 bad parameter,
 #                           and 32 for no such port)
-#   SENT <n>                n more bytes of Amiga data went to the port.
-#                           The Amiga sends at most TX_WINDOW bytes that
-#                           aren't yet SENT, and never more data than
-#                           CREDIT allows comes back, so neither side can
-#                           be flooded.
-#   LINES <cts> <dsr> <cd> <ri>   modem lines (1 = on), when they change
+#
+# The answer to POLL, in this order, each part only if there is something
+# to say:
 #   GONE                    the port was unplugged
-#   BACK                    and is back
+#   BACK                    and is back (an unplug between two polls gives
+#                           both)
+#   LINES <cts> <dsr> <cd> <ri>   modem lines (1 = on), if they changed
+#   SENT <n>                n more bytes of Amiga data went to the port (or
+#                           were thrown away, as the port was unplugged)
+#   'D' packets             data from the port, as much as there is and
+#                           the CREDIT allows
+#   END                     always last
+# The Amiga sends at most TX_WINDOW bytes that aren't yet SENT, and never
+# more data than CREDIT allows comes back, so neither side can be flooded.
 
 import errno
 import fcntl
@@ -68,8 +86,10 @@ OTHER_PORTS = os.environ.get('A314_SERIAL_PORTS', '/dev/ttyUSB* /dev/ttyACM*').s
 
 MAX_DATA = 251              # data bytes in one packet (252 with the type)
 TX_WINDOW = 4096            # Amiga data in flight, must match the device
-RX_BUFFER = 4096            # data read from the port but not yet sent
-POLL_SECONDS = 0.25         # how often modem lines and unplugged ports are checked
+RX_BUFFER = 16384           # data read from the port but not yet sent (over
+                            # a second at 115200 baud, as the Amiga may only
+                            # poll once a second while nothing is reading)
+CHECK_SECONDS = 0.25        # how often modem lines and unplugged ports are checked
 
 CMSPAR = 0o10000000000      # mark/space parity (Linux), missing from termios
 
@@ -188,9 +208,13 @@ class Port(object):
         self.settings = None
         self.fd = None
         self.gone = False
+        self.unplugged = False      # since the last answer
+        self.told_gone = False      # what the Amiga was last told
+        self.told_lines = None
         self.credit = 0             # bytes the Amiga can still take
         self.rx = b''               # read from the port, not yet sent
         self.tx = b''               # from the Amiga, not yet written
+        self.written = 0            # of it, written but not yet SENT
         self.lines = None
         self.break_until = None     # when the break being sent ends
         self.break_waiting = 0      # a break to send (microseconds) ...
@@ -265,7 +289,8 @@ class Port(object):
         self.credit = max(0, window)
         logger.info('Unit opened %s', name)
         self.send_line('OPENED ' + name)
-        self.poll()
+        self.check()
+        self.answer()
 
     def try_open(self):
         # Opens self.name. Returns None, or the ERR reply if it failed.
@@ -303,16 +328,37 @@ class Port(object):
         # but reported as sent so that the Amiga doesn't wait for ever.
         logger.warning('Lost %s', self.name)
         self.close_device()
-        self.gone = True
-        self.lines = None           # sent again when the port is back
-        self.send_line('GONE')
+        self.gone = self.unplugged = True
+        self.lines = None
         self.drop_tx()
 
     def drop_tx(self):
-        if self.tx:
-            self.send_line('SENT %d' % len(self.tx))
-            self.tx = b''
-            self.break_after = 0
+        self.written += len(self.tx)
+        self.tx = b''
+        self.break_after = 0
+
+    def answer(self):
+        # Answers POLL with what is waiting (see the top of the file)
+        if (self.gone or self.unplugged) and not self.told_gone:
+            self.send_line('GONE')
+            self.told_gone = True
+            self.told_lines = None  # sent again when the port is back
+        self.unplugged = False
+        if self.told_gone and not self.gone:
+            self.send_line('BACK')
+            self.told_gone = False
+        if self.lines is not None and self.lines != self.told_lines:
+            self.told_lines = self.lines
+            self.send_line('LINES %d %d %d %d' % self.lines)
+        if self.written:
+            self.send_line('SENT %d' % self.written)
+            self.written = 0
+        while self.rx and self.credit > 0:
+            n = min(len(self.rx), self.credit, MAX_DATA)
+            self.service.send(self.stream_id, b'D' + self.rx[:n])
+            self.rx = self.rx[n:]
+            self.credit -= n
+        self.send_line('END')
 
     def command(self, text):
         words = text.split()
@@ -330,9 +376,10 @@ class Port(object):
             logger.warning('%s before OPEN', cmd)
         elif cmd == 'SET':
             self.set(args)
+        elif cmd == 'POLL':
+            self.answer()
         elif cmd == 'CREDIT' and len(args) == 1 and args[0].isdigit():
             self.credit += int(args[0])
-            self.flush_rx()
         elif cmd == 'BREAK' and len(args) == 1 and args[0].isdigit():
             # After the data sent before it, and before the data after it.
             # There is nothing to send a break to while the port is
@@ -355,7 +402,7 @@ class Port(object):
         if self.name is None:
             return
         if self.gone:
-            self.send_line('SENT %d' % len(payload))
+            self.written += len(payload)
             return
         if len(self.tx) + len(payload) > TX_WINDOW:
             # Reported as sent, so that the Amiga's count of data in
@@ -363,7 +410,7 @@ class Port(object):
             keep = max(0, TX_WINDOW - len(self.tx))
             logger.warning('The Amiga sent more than TX_WINDOW bytes, dropping %d',
                 len(payload) - keep)
-            self.send_line('SENT %d' % (len(payload) - keep))
+            self.written += len(payload) - keep
             payload = payload[:keep]
         self.tx += payload
         self.write_some()
@@ -381,8 +428,7 @@ class Port(object):
         self.tx = self.tx[n:]
         if self.break_waiting:
             self.break_after -= n
-        if n:
-            self.send_line('SENT %d' % n)
+        self.written += n
         self.start_break()
 
     def read_some(self):
@@ -397,14 +443,6 @@ class Port(object):
             self.lost()
             return
         self.rx += d
-        self.flush_rx()
-
-    def flush_rx(self):
-        while self.rx and self.credit > 0:
-            n = min(len(self.rx), self.credit, MAX_DATA)
-            self.service.send(self.stream_id, b'D' + self.rx[:n])
-            self.rx = self.rx[n:]
-            self.credit -= n
 
     def wants_read(self):
         return self.fd is not None and len(self.rx) < RX_BUFFER
@@ -436,8 +474,9 @@ class Port(object):
                 pass
             self.start_break()      # one that came during this one
 
-    def poll(self):
-        # Checks the modem lines, and whether an unplugged port is back
+    def check(self):
+        # Checks the modem lines, and whether an unplugged port is back.
+        # The Amiga hears about them when it next polls.
         if self.gone:
             try:
                 self.open_device()
@@ -445,7 +484,6 @@ class Port(object):
                 return
             logger.info('%s is back', self.name)
             self.gone = False
-            self.send_line('BACK')
         if self.fd is None:
             return
         try:
@@ -457,9 +495,7 @@ class Port(object):
                 self.lost()
                 return
             lines = (1, 1, 1, 0)    # a port without modem lines (a pty)
-        if lines != self.lines:
-            self.lines = lines
-            self.send_line('LINES %d %d %d %d' % lines)
+        self.lines = lines
 
     def close(self):
         if self.name:
@@ -502,11 +538,11 @@ class SerialService(object):
             del self.ports[stream_id]
 
     def run(self):
-        next_poll = time.time()
+        next_check = time.time()
         while True:
             readers = [self.a314d] + [p.fd for p in self.ports.values() if p.wants_read()]
             writers = [p.fd for p in self.ports.values() if p.wants_write()]
-            wake = [next_poll] + [p.break_until for p in self.ports.values() if p.break_until]
+            wake = [next_check] + [p.break_until for p in self.ports.values() if p.break_until]
             timeout = max(0, min(wake) - time.time())
             rl, wl, _ = select.select(readers, writers, [], timeout)
             if self.a314d in rl:
@@ -517,10 +553,10 @@ class SerialService(object):
                     port.write_some()
                 if port.fd in rl:
                     port.read_some()
-            if time.time() >= next_poll:
-                next_poll = time.time() + POLL_SECONDS
+            if time.time() >= next_check:
+                next_check = time.time() + CHECK_SECONDS
                 for port in self.ports.values():
-                    port.poll()
+                    port.check()
 
 
 if __name__ == '__main__':

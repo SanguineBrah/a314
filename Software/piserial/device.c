@@ -13,6 +13,19 @@
  * piserial.py for the messages. Only the commands of serial.device are
  * known; the modem lines can be read (SDCMD_QUERY) but not set.
  *
+ * The Pi only answers, so that nothing arrives while a program such as
+ * WHDLoad has taken over the machine: received data, modem line changes
+ * and SENT all wait on the Pi until the device asks for them with POLL.
+ * One POLL is out at a time, and its answer ends with END. The device
+ * polls
+ *  - once a second while a unit is open, for the modem lines;
+ *  - as soon as a read has to wait for data, and after SDCMD_QUERY;
+ *  - while reads wait (or data being written isn't all SENT yet): straight
+ *    after an answer that brought data, so that a fast stream keeps up,
+ *    and otherwise every POLL_MICROS, so that an idle line costs little.
+ * No polls are sent while the system is taken over, as the worker doesn't
+ * run.
+ *
  * Requests are passed to a worker process, which talks to a314.device.
  * The worker is a process, rather than a task, so that it can read the
  * environment variables. It works under Forbid(), except while it reads
@@ -60,6 +73,7 @@ struct IntuitionBase *IntuitionBase;
 #define MIN_RBUFLEN	64
 #define MAX_RBUFLEN	65536
 #define OPEN_TIMEOUT	5		/* seconds */
+#define POLL_MICROS	40000		/* between polls while data is wanted but nothing comes */
 #define ERR_LINE	SerErr_LineErr	/* the connection to the Pi is gone */
 
 /* Signals of the worker process. They are given to its ports before it
@@ -131,6 +145,13 @@ struct SerUnit
 	BOOL stopped;			/* CMD_STOP */
 	volatile UWORD status;		/* for SDCMD_QUERY */
 
+	BOOL poll_sent;			/* a POLL is out, its END not yet back */
+	BOOL poll_due;			/* send a POLL as soon as possible */
+	BOOL poll_soon;			/* send one at the next quick tick */
+	BOOL poll_empty;		/* the last answer brought no data */
+	BOOL answer_data;		/* the answer coming in brought some */
+	volatile BOOL queried;		/* SDCMD_QUERY was used (by begin_io()) */
+
 	UBYTE in_buf[MAX_PACKET + 4];
 	UBYTE out_buf[MAX_PACKET];
 };
@@ -143,8 +164,9 @@ struct SerialDevice
 	struct A314_IORequest a314_ior;	/* keeps a314.device open */
 	struct Process *worker;
 	struct MsgPort io_port, ctl_port, a314_port;
-	struct timerequest timer_req;
-	BOOL timer_open, timer_pending;
+	struct timerequest timer_req;	/* once a second */
+	struct timerequest quick_req;	/* POLL_MICROS, for polls */
+	BOOL timer_open, timer_pending, quick_pending;
 	struct SerUnit units[UNIT_COUNT];
 };
 
@@ -451,6 +473,46 @@ static ULONG ring_free(struct SerUnit *u)
 	return u->ring_size - u->ring_count - u->credit;
 }
 
+/* ---------------------------------------------------------------------- */
+/* Polling (worker only, under Forbid; see the top of the file)           */
+
+static void start_quick_timer(struct SerialDevice *dev);
+
+static BOOL reads_waiting(struct SerUnit *u)
+{
+	return u->reads.lh_Head->ln_Succ != NULL;
+}
+
+/* Polls at the next quick tick, unless a poll is out or coming already
+   (if a POLL is out, its END decides what comes next) */
+static void poll_later(struct SerUnit *u)
+{
+	if (u->poll_sent || u->poll_due || u->poll_soon)
+		return;
+	u->poll_soon = TRUE;
+	start_quick_timer(the_device);
+}
+
+/* Data is wanted: polls now, or after an empty answer, at the next quick
+   tick */
+static void want_data(struct SerUnit *u)
+{
+	if (u->poll_empty)
+		poll_later(u);
+	else if (!u->poll_sent && !u->poll_soon)
+		u->poll_due = TRUE;
+}
+
+/* The answer to a POLL is complete */
+static void poll_answered(struct SerUnit *u)
+{
+	u->poll_sent = FALSE;
+	u->poll_empty = !u->answer_data;
+	u->answer_data = FALSE;
+	if (reads_waiting(u) || u->in_flight)
+		want_data(u);
+}
+
 /* Gives received data to the waiting reads, oldest first */
 static void serve_reads(struct SerUnit *u)
 {
@@ -496,6 +558,7 @@ static void received(struct SerUnit *u, UBYTE *data, ULONG n)
 	if (n > u->credit)
 		n = u->credit;	/* more than allowed: can't happen */
 	u->credit -= n;
+	u->answer_data = TRUE;
 	while (n--)
 	{
 		u->ring[u->ring_head++] = *data++;
@@ -553,6 +616,7 @@ static void send_next(struct SerUnit *u)
 		p = put_num(p, u->ring_size);
 		u->credit = u->ring_size;
 		u->open_sent = TRUE;
+		u->poll_sent = TRUE;	/* OPENED comes with a poll's answer */
 		send_line(u, p);
 		return;
 	}
@@ -572,6 +636,14 @@ static void send_next(struct SerUnit *u)
 		ULONG n = ring_free(u);
 		u->credit += n;
 		send_line(u, put_num(put_str(p, "CCREDIT "), n));
+		return;
+	}
+
+	if (u->poll_due)
+	{
+		u->poll_due = FALSE;
+		u->poll_sent = TRUE;
+		send_line(u, put_str(p, "CPOLL"));
 		return;
 	}
 
@@ -629,6 +701,7 @@ static void send_next(struct SerUnit *u)
 		}
 		ior->IOSer.io_Actual += i;
 		u->in_flight += i;
+		poll_later(u);		/* for SENT */
 		send_line(u, p);
 		if (done)
 		{
@@ -657,8 +730,9 @@ static void send_next(struct SerUnit *u)
 	}
 }
 
-/* A reply line from the Pi. BACK, and PORT and END (for Prefs), are
-   ignored on purpose. */
+/* A reply line from the Pi. BACK, and PORT (for Prefs), are ignored on
+   purpose. END ends the answer to a POLL (or a PORTS list, which only
+   Prefs asks for). */
 static void handle_line(struct SerUnit *u, const UBYTE *p, const UBYTE *end)
 {
 	const UBYTE *rest;
@@ -681,6 +755,11 @@ static void handle_line(struct SerUnit *u, const UBYTE *p, const UBYTE *end)
 	}
 	else if (starts_with(p, end, "GONE", &rest))
 		u->status |= ST_CTS | ST_DSR | ST_CD;
+	else if (starts_with(p, end, "END", &rest))
+	{
+		if (u->poll_sent)
+			poll_answered(u);
+	}
 	else if (starts_with(p, end, "OPENED", &rest) && u->state == U_OPENING)
 	{
 		u->state = U_OPEN;
@@ -848,6 +927,8 @@ static void handle_request(struct IOExtSer *ior)
 		{
 			AddTail(&u->reads, &ior->IOSer.io_Message.mn_Node);
 			serve_reads(u);
+			if (reads_waiting(u))
+				want_data(u);
 		}
 		break;
 
@@ -977,6 +1058,7 @@ static void start_open(struct SerUnit *u, struct CtlMsg *cm)
 	u->ring_head = u->ring_count = u->credit = u->in_flight = 0;
 	u->status = ST_CTS | ST_DSR | ST_CD;
 	u->open_sent = u->set_waiting = u->need_clear = u->need_default_set = u->stopped = FALSE;
+	u->poll_sent = u->poll_due = u->poll_soon = u->poll_empty = u->answer_data = u->queried = FALSE;
 	u->generation++;
 	u->timeout = OPEN_TIMEOUT;
 	u->state = U_CONNECTING;
@@ -1010,7 +1092,18 @@ static void start_timer(struct SerialDevice *dev)
 	}
 }
 
-/* Once a second while a unit is being opened */
+static void start_quick_timer(struct SerialDevice *dev)
+{
+	if (dev->timer_open && !dev->quick_pending)
+	{
+		dev->quick_req.tr_time.tv_secs = 0;
+		dev->quick_req.tr_time.tv_micro = POLL_MICROS;
+		SendIO((struct IORequest *)&dev->quick_req);
+		dev->quick_pending = TRUE;
+	}
+}
+
+/* Once a second while a unit is being opened or is open */
 static void tick(struct SerialDevice *dev)
 {
 	int i;
@@ -1019,6 +1112,15 @@ static void tick(struct SerialDevice *dev)
 	for (i = 0; i < UNIT_COUNT; i++)
 	{
 		struct SerUnit *u = &dev->units[i];
+		if (u->state == U_OPEN)
+		{
+			/* For the modem lines and the port being unplugged */
+			if (!u->poll_sent)
+				u->poll_due = TRUE;
+			send_next(u);
+			again = TRUE;
+			continue;
+		}
 		if (u->state != U_CONNECTING && u->state != U_OPENING)
 			continue;
 		if (--u->timeout == 0)
@@ -1033,6 +1135,42 @@ static void tick(struct SerialDevice *dev)
 	}
 	if (again)
 		start_timer(dev);
+}
+
+/* POLL_MICROS after an empty answer, for the units that still want data */
+static void quick_tick(struct SerialDevice *dev)
+{
+	int i;
+	for (i = 0; i < UNIT_COUNT; i++)
+	{
+		struct SerUnit *u = &dev->units[i];
+		if (!u->poll_soon)
+			continue;
+		u->poll_soon = u->poll_empty = FALSE;
+		if (u->state == U_OPEN)
+		{
+			want_data(u);
+			send_next(u);
+		}
+	}
+}
+
+/* SDCMD_QUERY asks for a poll, as the program wants to know what has come */
+static void check_queries(struct SerialDevice *dev)
+{
+	int i;
+	for (i = 0; i < UNIT_COUNT; i++)
+	{
+		struct SerUnit *u = &dev->units[i];
+		if (!u->queried)
+			continue;
+		u->queried = FALSE;
+		if (u->state == U_OPEN)
+		{
+			want_data(u);
+			send_next(u);
+		}
+	}
 }
 
 void worker_run()
@@ -1052,6 +1190,7 @@ void worker_run()
 		dev->timer_req.tr_node.io_Message.mn_Length = sizeof(struct timerequest);
 		dev->timer_req.tr_node.io_Command = TR_ADDREQUEST;
 		dev->timer_open = OpenDevice(TIMERNAME, UNIT_VBLANK, (struct IORequest *)&dev->timer_req, 0) == 0;
+		dev->quick_req = dev->timer_req;	/* a second request, opened too */
 	}
 
 	for (;;)
@@ -1077,14 +1216,25 @@ void worker_run()
 			while ((msg = GetMsg(&dev->a314_port)))
 				handle_a314_reply((struct A314_IORequest *)msg);
 		if (sigs & (1UL << SIGB_IO))
+		{
 			while ((msg = GetMsg(&dev->io_port)))
 				handle_request((struct IOExtSer *)msg);
+			check_queries(dev);
+		}
 		if (sigs & (1UL << SIGB_TIMER))
 		{
-			if (GetMsg(dev->timer_req.tr_node.io_Message.mn_ReplyPort))
+			while ((msg = GetMsg(dev->timer_req.tr_node.io_Message.mn_ReplyPort)))
 			{
-				dev->timer_pending = FALSE;
-				tick(dev);
+				if (msg == &dev->timer_req.tr_node.io_Message)
+				{
+					dev->timer_pending = FALSE;
+					tick(dev);
+				}
+				else
+				{
+					dev->quick_pending = FALSE;
+					quick_tick(dev);
+				}
 			}
 		}
 		Permit();
@@ -1131,6 +1281,10 @@ static void begin_io(__reg("a6") struct SerialDevice *dev, __reg("a1") struct IO
 		ior->io_Status = u->status;
 		u->status &= ~(IO_STATF_WROTEBREAK | IO_STATF_READBREAK);	/* reported once */
 		Permit();
+		/* The program wants to know what has come, so the worker asks the
+		   Pi (see check_queries()) */
+		u->queried = TRUE;
+		Signal(&dev->worker->pr_Task, 1UL << SIGB_IO);
 		break;
 
 	case CMD_READ:

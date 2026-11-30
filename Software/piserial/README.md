@@ -86,3 +86,13 @@ Pi only sends as much as the Amiga has room for (io_RBufLen), and the
 Amiga only sends as much as the Pi has room for. If the Amiga can't keep
 up, data waits on the Pi and in the adapter, and with RTS/CTS handshaking
 the device at the other end is held up as well.
+
+The Pi never sends anything to the Amiga unasked, so nothing arrives while
+a program such as WHDLoad has taken over the Amiga. Received data, changes
+of the modem lines, a port being unplugged, and how much of the Amiga's
+data has been written all wait on the Pi until a314serial.device asks for
+them (POLL). It asks once a second while a unit is open, and while a
+program is waiting for data: as soon as a read has to wait, straight away
+again after an answer that brought data (so a fast stream keeps up), and
+otherwise every 40 ms. The Pi keeps up to 16 KB of
+received data while it waits to be asked.
