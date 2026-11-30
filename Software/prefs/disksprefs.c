@@ -5,8 +5,9 @@
  * of a314disk.device, the drives PD0: to PD3:, and of a314scsi.device:
  *
  * - Change... and Eject put an image in a drive, or take it out, at once.
- *   "At start" makes the drive's image the one it gets when the Amiga
- *   starts.
+ *   "At start" is ticked if the drive gets an image when the Amiga starts.
+ *   Ticking it makes that the drive's image now; unticking it has the
+ *   drive start empty.
  * - The SCSI units' images are used from the next start of the Amiga.
  * - USB memory sticks in the Pi (the drives USB0: to USB3:, if they are
  *   installed) are shown, and Eject makes one safe to pull out. This is
@@ -53,7 +54,11 @@
 #define DRIVES		4
 #define SCSI_UNITS	4
 #define ROWS		(DRIVES + SCSI_UNITS)
-#define PATH_LEN	250		/* relative to the Pi user's home */
+/* The longest path (relative to the Pi user's home): a line to the Pi is
+   at most 251 bytes, and the longest, "SCSISET 3 1 <path as hex>", leaves
+   239 for the hex, two digits a byte. The Pi sends a longer one as *. */
+#define PATH_LEN	119
+#define CMD_LEN		(2 * PATH_LEN + 24)
 #define MAX_FILES	200
 #define NAME_LEN	120		/* the longest the Pi sends */
 
@@ -88,6 +93,7 @@ struct Image_
 {
 	char path[PATH_LEN + 1];	/* "" for none */
 	BOOL rw;
+	BOOL too_long;			/* an image whose path is too long */
 };
 
 struct FileEntry
@@ -392,22 +398,52 @@ static BOOL simple_cmd(const char *text)
 	return FALSE;
 }
 
+static BOOL has_image(struct Image_ *img)
+{
+	return img->path[0] || img->too_long;
+}
+
 static BOOL same_image(struct Image_ *a, struct Image_ *b)
 {
-	return strcmp(a->path, b->path) == 0 && (!a->path[0] || a->rw == b->rw);
+	return strcmp(a->path, b->path) == 0 && a->too_long == b->too_long &&
+		(!has_image(a) || a->rw == b->rw);
+}
+
+/* An image from a D, A or S line: the path as hex, - for none, or * if it
+   is too long for a line */
+static void set_image(struct Image_ *img, const char *hex, BOOL rw)
+{
+	img->too_long = strcmp(hex, "*") == 0;
+	from_hex(img->too_long ? "-" : hex, img->path, PATH_LEN + 1);
+	img->rw = rw;
+}
+
+/* cmd: start, then the image's path as hex ("-" if img is NULL or empty);
+   FALSE, with a message, if the path is one the Pi couldn't send */
+static BOOL image_cmd(char *cmd, const char *start, struct Image_ *img)
+{
+	int n = strlen(start);
+	if (img && img->too_long)
+	{
+		set_msg("The path of the image on the Pi is too long");
+		return FALSE;
+	}
+	strcpy(cmd, start);
+	to_hex(img ? img->path : "", cmd + n, CMD_LEN - n);
+	return TRUE;
 }
 
 static BOOL load_state(void)
 {
-	char hex[2 * PATH_LEN + 8];
+	char hex[256];		/* as long as a line */
 	int i;
 
 	if (!connect_pi() || !send_cmd("DISKS"))
 		return FALSE;
 	for (i = 0; i < DRIVES; i++)
 	{
-		drives[i].path[0] = '\0';
-		auto_images[i].path[0] = '\0';
+		set_image(&drives[i], "-", FALSE);
+		set_image(&auto_images[i], "-", FALSE);
 	}
 	drives_known = FALSE;
 	for (;;)
@@ -418,23 +454,21 @@ static BOOL load_state(void)
 			return FALSE;
 		if (strcmp(line, "END") == 0)
 			break;
-		if (sscanf(line, "D %d %3s %500s", &unit, rw, hex) == 3 && unit >= 0 && unit < DRIVES)
+		if (sscanf(line, "D %d %3s %255s", &unit, rw, hex) == 3 && unit >= 0 && unit < DRIVES)
 		{
 			if (rw[0] != '?')
 				drives_known = TRUE;
-			from_hex(hex, drives[unit].path, PATH_LEN + 1);
-			drives[unit].rw = rw[0] == 'r' && rw[1] == 'w';
+			set_image(&drives[unit], hex, rw[0] == 'r' && rw[1] == 'w');
 		}
-		else if (sscanf(line, "A %d %3s %500s", &unit, rw, hex) == 3 && unit >= 0 && unit < DRIVES)
+		else if (sscanf(line, "A %d %3s %255s", &unit, rw, hex) == 3 && unit >= 0 && unit < DRIVES)
 		{
-			from_hex(hex, auto_images[unit].path, PATH_LEN + 1);
-			auto_images[unit].rw = rw[0] == '1';
+			set_image(&auto_images[unit], hex, rw[0] == '1');
 		}
 	}
 	for (i = 0; i < DRIVES; i++)
 	{
 		drives_orig[i] = drives[i];
-		at_start[i] = drives[i].path[0] && same_image(&drives[i], &auto_images[i]);
+		at_start[i] = has_image(&auto_images[i]);
 		at_start_changed[i] = FALSE;
 	}
 
@@ -442,8 +476,7 @@ static BOOL load_state(void)
 		return FALSE;
 	for (i = 0; i < SCSI_UNITS; i++)
 	{
-		scsi[i].path[0] = '\0';
-		scsi[i].rw = FALSE;
+		set_image(&scsi[i], "-", FALSE);
 		scsi_changed[i] = FALSE;
 	}
 	for (;;)
@@ -454,10 +487,9 @@ static BOOL load_state(void)
 			return FALSE;
 		if (strcmp(line, "END") == 0)
 			break;
-		if (sscanf(line, "S %d %3s %500s", &unit, rw, hex) == 3 && unit >= 0 && unit < SCSI_UNITS)
+		if (sscanf(line, "S %d %3s %255s", &unit, rw, hex) == 3 && unit >= 0 && unit < SCSI_UNITS)
 		{
-			from_hex(hex, scsi[unit].path, PATH_LEN + 1);
-			scsi[unit].rw = rw[0] == '1';
+			set_image(&scsi[unit], hex, rw[0] == '1');
 		}
 	}
 	return TRUE;
@@ -465,7 +497,7 @@ static BOOL load_state(void)
 
 static BOOL list_files(const char *dir)
 {
-	char cmd[2 * PATH_LEN + 16], hex[2 * PATH_LEN + 8];
+	char cmd[2 * PATH_LEN + 16], hex[256];
 	strcpy(cmd, "FILES ");
 	to_hex(dir, cmd + 6, sizeof(cmd) - 6);
 	nfiles = 0;
@@ -489,7 +521,7 @@ static BOOL list_files(const char *dir)
 			set_msg(line[3] ? line + 4 : "Error");
 			return FALSE;
 		}
-		if (nfiles < MAX_FILES && sscanf(line, "F %3s %lu %500s", kind, &size, hex) == 3)
+		if (nfiles < MAX_FILES && sscanf(line, "F %3s %lu %255s", kind, &size, hex) == 3)
 		{
 			files[nfiles].dir = kind[0] == 'd';
 			files[nfiles].size = size;
@@ -522,6 +554,8 @@ static void show_row(int row)
 
 	if (row < DRIVES && !drives_known)
 		strcpy(text, "(not in use: mount PD0: first)");
+	else if (img->too_long)
+		strcpy(text, "(an image whose path is too long)");
 	else if (!img->path[0])
 		strcpy(text, row < DRIVES ? "(empty)" : "(none)");
 	else
@@ -577,6 +611,22 @@ static void fb_enter(struct Gui *fb, const char *dir)
 		list_files(fb_dir);
 	}
 	fb_show(fb);
+}
+
+/* dir/name in out (PATH_LEN + 1 bytes); FALSE, with a message, if that is
+   too long */
+static BOOL join_path(const char *dir, const char *name, char *out)
+{
+	if (strlen(dir) + 1 + strlen(name) > PATH_LEN)
+	{
+		set_msg("The path is too long");
+		return FALSE;
+	}
+	if (dir[0])
+		sprintf(out, "%s/%s", dir, name);
+	else
+		strcpy(out, name);
+	return TRUE;
 }
 
 /* A file browser for disk images on the Pi; TRUE with the chosen file in
@@ -636,15 +686,8 @@ static BOOL choose_file(char *out, BOOL *writable, BOOL writable_choice)
 				if (files[n].dir)
 				{
 					char dir[PATH_LEN + 1];
-					if (!fb_dir[0])
-						strcpy(dir, files[n].name);
-					else if (strlen(fb_dir) + strlen(files[n].name) + 1 < PATH_LEN)
-						sprintf(dir, "%s/%s", fb_dir, files[n].name);
-					else
-					{
-						set_msg("The path is too long");
+					if (!join_path(fb_dir, files[n].name, dir))
 						break;
-					}
 					selected = -1;
 					fb_enter(fb, dir);
 				}
@@ -671,15 +714,8 @@ static BOOL choose_file(char *out, BOOL *writable, BOOL writable_choice)
 			ok:
 				if (selected >= 0 && selected < nfiles)
 				{
-					if (!fb_dir[0])
-						strcpy(out, files[selected].name);
-					else if (strlen(fb_dir) + strlen(files[selected].name) + 1 <= PATH_LEN)
-						sprintf(out, "%s/%s", fb_dir, files[selected].name);
-					else
-					{
-						set_msg("The path is too long");
+					if (!join_path(fb_dir, files[selected].name, out))
 						break;
-					}
 					if (writable_choice)
 						*writable = gui_get_check(fb, ID_FB_WRITE);
 					chosen = done = TRUE;
@@ -710,10 +746,9 @@ static const char *file_part(const char *path)
 
 static BOOL insert(int unit, struct Image_ *img)
 {
-	char cmd[2 * PATH_LEN + 24], msg[64];
-	int n = sprintf(cmd, "INSERT %d %d ", unit, img->rw ? 1 : 0);
-	to_hex(img->path, cmd + n, sizeof(cmd) - n);
-	if (!simple_cmd(cmd))
+	char cmd[CMD_LEN], start[16], msg[64];
+	sprintf(start, "INSERT %d %d ", unit, img->rw ? 1 : 0);
+	if (!image_cmd(cmd, start, img) || !simple_cmd(cmd))
 		return FALSE;
 	/* A short message of our own, rather than the Pi's, which names the
 	   whole path */
@@ -734,6 +769,13 @@ static BOOL eject(int unit)
 	return TRUE;
 }
 
+/* The drive's start-up image is the one in it now (or is to be, when saved),
+   so that it follows when the drive's image is changed */
+static BOOL start_follows(int unit)
+{
+	return at_start[unit] && (at_start_changed[unit] || same_image(&drives[unit], &auto_images[unit]));
+}
+
 static void change_pressed(int row)
 {
 	struct Image_ img;
@@ -743,20 +785,25 @@ static void change_pressed(int row)
 		return;
 	}
 	img = row < DRIVES ? drives[row] : scsi[row - DRIVES];
+	if (img.too_long)
+		img.path[0] = '\0';	/* the browser starts at home */
 	if (!choose_file(img.path, &img.rw, row < DRIVES))
 		return;
+	img.too_long = FALSE;
 	if (row < DRIVES)
 	{
+		BOOL follows = start_follows(row);
 		if (insert(row, &img))
 		{
 			drives[row] = img;
-			if (at_start[row])
+			if (follows)
 				at_start_changed[row] = TRUE;
 		}
 	}
 	else
 	{
 		strcpy(scsi[row - DRIVES].path, img.path);
+		scsi[row - DRIVES].too_long = FALSE;
 		scsi_changed[row - DRIVES] = TRUE;
 		set_msg("Save to use it from the next start");
 	}
@@ -767,10 +814,13 @@ static void eject_pressed(int row)
 {
 	if (row < DRIVES)
 	{
-		if (drives_known && drives[row].path[0] && eject(row))
+		if (drives_known && has_image(&drives[row]))
 		{
-			drives[row].path[0] = '\0';
-			if (at_start[row])
+			BOOL follows = start_follows(row);
+			if (!eject(row))
+				return;
+			set_image(&drives[row], "-", FALSE);
+			if (follows)
 			{
 				at_start[row] = FALSE;
 				at_start_changed[row] = TRUE;
@@ -778,9 +828,9 @@ static void eject_pressed(int row)
 			}
 		}
 	}
-	else if (scsi[row - DRIVES].path[0])
+	else if (has_image(&scsi[row - DRIVES]))
 	{
-		scsi[row - DRIVES].path[0] = '\0';
+		set_image(&scsi[row - DRIVES], "-", FALSE);
 		scsi_changed[row - DRIVES] = TRUE;
 		set_msg("Save to take it away from the next start");
 	}
@@ -792,16 +842,23 @@ static void check_pressed(int row, BOOL on)
 {
 	if (row < DRIVES)
 	{
-		if (!drives[row].path[0])
+		char msg[80];
+		if (on && !has_image(&drives[row]))
 		{
 			set_msg("Put an image in the drive first");
 			gui_set_check(gui, ID_CHECK + row, FALSE);
 			return;
 		}
+		/* Unticked, a start-up image other than the one in the drive is
+		   named, as it isn't shown anywhere else */
+		if (!on && !start_follows(row) && auto_images[row].path[0])
+			sprintf(msg, "Save to start without %.40s in this drive", file_part(auto_images[row].path));
+		else
+			strcpy(msg, on ? "Save to have this disk in the drive at start" :
+				"Save to start without a disk in this drive");
 		at_start[row] = on;
 		at_start_changed[row] = TRUE;
-		set_msg(at_start[row] ? "Save to have this disk in the drive at start" :
-			"Save to start without a disk in this drive");
+		set_msg(msg);
 	}
 	else
 	{
@@ -811,30 +868,48 @@ static void check_pressed(int row, BOOL on)
 	}
 }
 
+/* A start-up image other than the one in the drive is not shown in the
+   rows, so it is named in the message line when the window opens */
+static void show_start_note(void)
+{
+	char msg[80];
+	int i;
+	for (i = 0; i < DRIVES; i++)
+	{
+		if (!at_start[i] || same_image(&drives[i], &auto_images[i]))
+			continue;
+		if (auto_images[i].too_long)
+			sprintf(msg, "PD%d: gets another image at start", i);
+		else
+			sprintf(msg, "PD%d: gets %.40s at start", i, file_part(auto_images[i].path));
+		set_msg(msg);
+		return;
+	}
+}
+
 /* Save: the start-up images and SCSI units that were changed */
 static BOOL save_settings(void)
 {
-	char cmd[2 * PATH_LEN + 24];
-	int i, n;
+	char cmd[CMD_LEN], start[16];
+	int i;
 	BOOL ok = TRUE;
 
+	/* Asked before anything is saved, so that Cancel leaves it all */
+	if (scsi_changed[0] && !gui_ask(gui, "Hard disk unit 0 is usually the disk the Amiga\nstarts from. Change it?", "Change|Cancel"))
+		return FALSE;
 	for (i = 0; i < DRIVES; i++)
 	{
 		if (!at_start_changed[i])
 			continue;
-		n = sprintf(cmd, "AUTO %d %d ", i, drives[i].rw ? 1 : 0);
-		to_hex(at_start[i] ? drives[i].path : "", cmd + n, sizeof(cmd) - n);
-		ok = simple_cmd(cmd) && ok;
+		sprintf(start, "AUTO %d %d ", i, drives[i].rw ? 1 : 0);
+		ok = image_cmd(cmd, start, at_start[i] ? &drives[i] : NULL) && simple_cmd(cmd) && ok;
 	}
-	if (scsi_changed[0] && !gui_ask(gui, "Hard disk unit 0 is usually the disk the Amiga\nstarts from. Change it?", "Change|Cancel"))
-		return FALSE;
 	for (i = 0; i < SCSI_UNITS; i++)
 	{
 		if (!scsi_changed[i])
 			continue;
-		n = sprintf(cmd, "SCSISET %d %d ", i, scsi[i].rw ? 1 : 0);
-		to_hex(scsi[i].path, cmd + n, sizeof(cmd) - n);
-		ok = simple_cmd(cmd) && ok;
+		sprintf(start, "SCSISET %d %d ", i, scsi[i].rw ? 1 : 0);
+		ok = image_cmd(cmd, start, &scsi[i]) && simple_cmd(cmd) && ok;
 	}
 	return ok;
 }
@@ -873,7 +948,9 @@ static BOOL unsaved(void)
 
 #define USB_UNITS		4
 #define ACTION_USB_EJECT	0x5503	/* L:a314usb's eject packet */
-#define USB_REFRESH_SECS	2
+/* Every refresh asks each drive's handler, which asks the Pi, and the
+   window waits for the answers: not too often, then */
+#define USB_REFRESH_SECS	5
 
 #define USB_NONE	0		/* no such drive */
 #define USB_EMPTY	1
@@ -929,6 +1006,34 @@ static struct MsgPort *usb_port(int n)
 	return port;
 }
 
+/* The name of the volume vol (a BPTR from a handler) in name, if it is
+   still in the DOS list: the handler may have taken it out and freed it
+   (a stick was pulled out) after it answered. The list is looked at under
+   Forbid(), as on Kickstart 1.3 (LockDosList() is 2.0 and later). */
+static BOOL volume_name(BPTR vol, char *name, int size)
+{
+	struct RootNode *root = (struct RootNode *)DOSBase->dl_Root;
+	struct DosInfo *info = (struct DosInfo *)BADDR(root->rn_Info);
+	struct DeviceList *dl;
+	BOOL found = FALSE;
+
+	Forbid();
+	for (dl = (struct DeviceList *)BADDR(info->di_DevInfo); dl; dl = (struct DeviceList *)BADDR(dl->dl_Next))
+	{
+		if (dl == (struct DeviceList *)BADDR(vol) && dl->dl_Type == DLT_VOLUME)
+		{
+			UBYTE *b = (UBYTE *)BADDR(dl->dl_Name);
+			int len = b[0] < size - 1 ? b[0] : size - 1;
+			memcpy(name, b + 1, len);
+			name[len] = '\0';
+			found = TRUE;
+			break;
+		}
+	}
+	Permit();
+	return found;
+}
+
 /* What is in each USB drive, shown if it changed */
 static void refresh_usb(void)
 {
@@ -950,21 +1055,12 @@ static void refresh_usb(void)
 
 		if (port && send_packet(port, ACTION_DISK_INFO, MKBADDR(id), &res2))
 		{
-			if (id->id_DiskType == ID_NO_DISK_PRESENT || !id->id_VolumeNode)
+			if (id->id_DiskType == ID_NO_DISK_PRESENT || !id->id_VolumeNode ||
+				!volume_name(id->id_VolumeNode, name, sizeof(name)))
 				state = USB_EMPTY;
 			else
 			{
-				struct DeviceList *vol;
-				UBYTE *b;
-				int len;
 				state = USB_STICK;
-				Forbid();
-				vol = (struct DeviceList *)BADDR(id->id_VolumeNode);
-				b = (UBYTE *)BADDR(vol->dl_Name);
-				len = b[0] < 31 ? b[0] : 31;
-				memcpy(name, b + 1, len);
-				name[len] = 0;
-				Permit();
 				usb_in_use[n] = id->id_InUse != DOSFALSE;
 			}
 		}
@@ -1165,6 +1261,7 @@ int main(void)
 	gui_set_text(gui, ID_HEAD4, "Writable");
 	gui_set_text(gui, ID_HEAD5, "USB memory sticks in the Pi:");
 	show_all();
+	show_start_note();
 	open_usb();
 	refresh_usb();
 	start_usb_timer();

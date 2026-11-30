@@ -34,6 +34,7 @@
 #   D <unit> <rw> <file or ->   what a drive has now (rw - if empty)
 #   A <unit> <rw> <file>        what a drive gets at start
 #   S <unit> <rw> <file>        a SCSI unit's image
+#   (in D, A and S lines the file is * if its name is too long for a line)
 #   END                     the end of a list
 #   OK <text>, ERR <text>   the answer to INSERT, EJECT, AUTO and SCSISET
 
@@ -55,7 +56,7 @@ DISK_CONF = os.environ.get('A314PREFS_DISK_CONF', '/etc/opt/a314/disk.conf')
 SCSI_CONF = os.environ.get('A314PREFS_SCSI_CONF', '/etc/opt/a314/scsi.conf')
 DISK_CONTROL = ('localhost', int(os.environ.get('A314PREFS_DISK_PORT', '23890')))
 NUM_DRIVES = 4
-NUM_SCSI = 7
+NUM_SCSI = 4         # the units the Disks tool shows (scsi.py has more)
 IMAGE_EXTS = ('.adf', '.hdf')
 MAX_LINE = 251
 MAX_FILES = 500
@@ -161,10 +162,20 @@ class Session(object):
         self.stream_id = stream_id
 
     def send(self, line):
+        # Only OK and ERR texts can be too long (lines with file names are
+        # made to fit by image_line), and they are just cut short
         data = line.encode('latin-1', 'replace')
         if len(data) > MAX_LINE:
             data = data[:MAX_LINE]
         self.service.a314d.send_data(self.stream_id, data)
+
+    def image_line(self, start, path):
+        # A D, A or S line: start, then the file as hex, or * if that would
+        # make the line too long (a hex name cut short would be a wrong file)
+        word = to_hex(relative(path)) if path else '-'
+        if len(start) + len(word) > MAX_LINE:
+            word = '*'
+        self.send(start + word)
 
     def command(self, line):
         words = line.split()
@@ -212,7 +223,7 @@ class Session(object):
                         used.add(os.path.realpath(e['filename']))
             except ConfigError:
                 pass
-        for unit, (rw, name) in self.drive_status().items():
+        for unit, (rw, name) in (self.drive_status() or {}).items():
             if name:
                 used.add(os.path.realpath(name))
         return used
@@ -268,10 +279,10 @@ class Session(object):
         now = self.drive_status()
         for unit in range(NUM_DRIVES):
             rw, name = (now or {}).get(unit, ('-', ''))
-            self.send('D %d %s %s' % (unit, rw if now is not None else '?', to_hex(relative(name)) if name else '-'))
+            self.image_line('D %d %s ' % (unit, rw if now is not None else '?'), name)
         for e in entries(read_json(DISK_CONF), 'auto-insert'):
             if isinstance(e.get('filename'), str) and e['filename'] and isinstance(e.get('unit'), int):
-                self.send('A %d %d %s' % (e['unit'], 1 if e.get('rw') else 0, to_hex(relative(e['filename']))))
+                self.image_line('A %d %d ' % (e['unit'], 1 if e.get('rw') else 0), e['filename'])
         self.send('END')
 
     def cmd_insert(self, args):
@@ -318,7 +329,7 @@ class Session(object):
     def cmd_scsi(self, args):
         for e in entries(read_json(SCSI_CONF), 'units'):
             if isinstance(e.get('filename'), str) and e['filename'] and isinstance(e.get('unit'), int):
-                self.send('S %d %d %s' % (e['unit'], 1 if e.get('rw') else 0, to_hex(relative(e['filename']))))
+                self.image_line('S %d %d ' % (e['unit'], 1 if e.get('rw') else 0), e['filename'])
         self.send('END')
 
     def cmd_scsiset(self, args):
