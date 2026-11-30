@@ -54,6 +54,8 @@
 #define IDLE_BLOCKS	40	/* 2 seconds */
 #define SILENCE		2	/* samples this close to 0 are silence */
 #define PAULA_PRI	-50	/* precedence of PiAudio's channel allocation */
+#define RETRY_BLOCKS	10	/* while another program has the hardware,
+				   try to take it every 10th block (0.5 s) */
 
 #define HW_OFF		0	/* no sound hardware; the timer paces the blocks */
 #define HW_ON		1	/* playing */
@@ -113,6 +115,7 @@ BOOL timer_pending = FALSE;
 
 int hw_state = HW_OFF;
 int silent_blocks = 0;
+int retry_wait = 0;		/* blocks until the hardware is tried again */
 int pending_audio_reqs = 0;
 BOOL hw_lost = FALSE;		/* a channel was taken by another program */
 
@@ -396,9 +399,21 @@ void release_hw()
 /* Whether buffer index (0 or 2, both channels) is silent */
 BOOL is_silent(int index)
 {
+	ULONG *l = (ULONG *)audio_buffers[index];
 	BYTE *p = (BYTE *)audio_buffers[index];
 	int i;
-	for (i = 0; i < SAMPLES * 2; i++)
+
+	/* While idle the Pi sends exact zeros: check four samples at a time
+	   first (the buffers come from AllocMem, so they are longword
+	   aligned, and SAMPLES * 2 is a multiple of 4) */
+	for (i = 0; i < SAMPLES * 2 / 4; i++)
+		if (l[i])
+			break;
+	if (i == SAMPLES * 2 / 4)
+		return TRUE;
+
+	/* Something else than zeros: near-silence counts as silence too */
+	for (i *= 4; i < SAMPLES * 2; i++)
 		if (p[i] > SILENCE || p[i] < -SILENCE)
 			return FALSE;
 	return TRUE;
@@ -456,10 +471,15 @@ void handle_block(int index)
 	if (hw_state == HW_DRAINING && !silent && !hw_lost)
 		hw_state = HW_ON;		/* still open: carry on */
 
-	if (hw_state == HW_OFF && !silent)
+	if (retry_wait > 0)
+		retry_wait--;
+
+	if (hw_state == HW_OFF && !silent && retry_wait == 0)
 	{
 		if (use_ahi ? acquire_ahi() : acquire_paula())
 			hw_state = HW_ON;
+		else
+			retry_wait = RETRY_BLOCKS;	/* another program has it */
 	}
 
 	if (hw_state == HW_ON)
