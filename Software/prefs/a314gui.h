@@ -13,6 +13,10 @@
  * width of an average character of the font), y and h in rows (one gadget
  * high). An item's label goes to its left (to its right for a checkbox;
  * inside for a button). In a label, '_' marks the keyboard shortcut.
+ *
+ * The strings and arrays given to a314gui (the title, the items' labels,
+ * the choices of a cycle gadget, the lines of a list) are not copied: they
+ * must stay as they are while the window is open.
  */
 
 #ifndef A314GUI_H
@@ -61,11 +65,12 @@ struct GuiMenu
 /* Events */
 #define GUI_EV_NONE	0
 #define GUI_EV_CLOSE	1	/* the close gadget, or Esc */
-#define GUI_EV_GADGET	2	/* id: the item; value: see gui_wait() */
+#define GUI_EV_GADGET	2	/* id: the item; value: see gui_event() */
 #define GUI_EV_MENU	3	/* id: the menu item */
-#define GUI_EV_KEY	4	/* value: a key that is no shortcut (its character) */
+#define GUI_EV_KEY	4	/* value: a key that is no shortcut: its character
+				   (value & 0xff), and the qualifiers << 16 */
 #define GUI_EV_RAWKEY	5	/* value: the raw code of a cursor, function or Help
-				   key, and the qualifiers << 16 (2.0 and later) */
+				   key, and the qualifiers << 16 */
 
 struct GuiEvent
 {
@@ -94,6 +99,9 @@ BOOL gui_event(struct Gui *gui, struct GuiEvent *ev);
 void gui_set_text(struct Gui *gui, UWORD id, const char *text);	/* TEXT, LABEL, STRING */
 void gui_set_number(struct Gui *gui, UWORD id, LONG n);		/* INTEGER */
 void gui_set_check(struct Gui *gui, UWORD id, BOOL on);		/* CHECKBOX */
+/* CYCLE: n choices, in an array that ends with NULL. The gadget takes new
+   choices only when the array or n differs from the last call: a change
+   to the strings in the same array goes unnoticed (give a new array). */
 void gui_set_cycle(struct Gui *gui, UWORD id, const char **labels, int n, int active);
 void gui_set_list(struct Gui *gui, UWORD id, const char **lines, int n, int selected);
 void gui_set_slider(struct Gui *gui, UWORD id, LONG level, LONG max);

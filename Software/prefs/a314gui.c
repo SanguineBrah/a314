@@ -35,11 +35,12 @@
 
 #include "a314gui.h"
 
-#define MAX_ITEMS	48
 #define TEXT_LEN	160
 #define MAX_MENUS	24
-#define CHECK_W		26	/* the size of a gadtools checkbox */
+#define CHECK_W		26	/* the size of a checkbox */
 #define CHECK_H		11
+#define INT_CHARS	11	/* the longest number: "-2147483648" */
+#define LIST_ROW_H	9	/* a line of a 1.3 list, in topaz 8 */
 
 extern struct IntuitionBase *IntuitionBase;
 extern struct GfxBase *GfxBase;
@@ -72,7 +73,6 @@ struct Item
 	struct Border light, dark;
 	SHORT light_xy[6], dark_xy[6];
 	struct IntuiText itext;
-	char undo[TEXT_LEN];
 };
 
 struct Gui
@@ -91,7 +91,9 @@ struct Gui
 	const char *title;
 	struct Item *drag_area;		/* the AREA the mouse button went down in */
 	int n;
-	struct Item items[MAX_ITEMS];
+	struct Item *items;		/* n of them */
+	char undo[TEXT_LEN];		/* 1.3: for the string gadget being edited
+					   (only one is active at a time) */
 };
 
 /* Workbench 1.3's Intuition sends no raw keys (such as the cursor keys)
@@ -221,12 +223,17 @@ static void gt_save_strings(struct Gui *gui)
 	}
 }
 
+/* Makes the gadgets. If that fails, there are none: gui->glist and every
+   item's gad are NULL, and the items keep only their stored state. */
 static BOOL gt_make_gadgets(struct Gui *gui)
 {
 	struct Gadget *g;
 	struct NewGadget ng;
 	int i;
 
+	/* No item may keep a gadget of an earlier list, which is freed */
+	for (i = 0; i < gui->n; i++)
+		gui->items[i].gad = NULL;
 	gui->glist = NULL;
 	g = CreateContext(&gui->glist);
 	for (i = 0; i < gui->n && g; i++)
@@ -269,7 +276,7 @@ static BOOL gt_make_gadgets(struct Gui *gui)
 			break;
 		case GUI_INTEGER:
 			g = CreateGadget(INTEGER_KIND, g, &ng, GT_Underscore, '_', GTIN_Number, t->number,
-				GTIN_MaxChars, 10, GA_Disabled, t->disabled, TAG_DONE);
+				GTIN_MaxChars, INT_CHARS, GA_Disabled, t->disabled, TAG_DONE);
 			break;
 		case GUI_CHECKBOX:
 			ng.ng_Flags = PLACETEXT_RIGHT;
@@ -303,7 +310,16 @@ static BOOL gt_make_gadgets(struct Gui *gui)
 		}
 		t->gad = g;
 	}
-	return g != NULL;
+	if (!g)
+	{
+		/* Out of memory: free what was made */
+		FreeGadgets(gui->glist);
+		gui->glist = NULL;
+		for (i = 0; i < gui->n; i++)
+			gui->items[i].gad = NULL;
+		return FALSE;
+	}
+	return TRUE;
 }
 
 /* The boxes of the AREA items */
@@ -322,8 +338,11 @@ static void gt_draw_areas(struct Gui *gui)
 static void gt_remake(struct Gui *gui)
 {
 	gt_save_strings(gui);
-	RemoveGList(gui->win, gui->glist, -1);
-	FreeGadgets(gui->glist);
+	if (gui->glist)
+	{
+		RemoveGList(gui->win, gui->glist, -1);
+		FreeGadgets(gui->glist);
+	}
 	if (gt_make_gadgets(gui))
 	{
 		AddGList(gui->win, gui->glist, -1, -1, NULL);
@@ -394,7 +413,7 @@ static void old_draw_label(struct Gui *gui, struct Item *t)
 	if (!t->label[0])
 		return;
 	if (t->it.kind == GUI_CHECKBOX)
-		put_text(gui, gui->text_pen, t->px + 26 + 8, t->py + (t->ph - 8) / 2, t->label, 400);
+		put_text(gui, gui->text_pen, t->px + CHECK_W + 8, t->py + (t->ph - 8) / 2, t->label, 400);
 	else if (t->it.kind == GUI_LIST)
 		put_text(gui, gui->text_pen, t->px, t->py - gui->rh + 3, t->label, t->pw);
 	else if (t->it.kind != GUI_BUTTON)
@@ -406,7 +425,10 @@ static void old_draw_label(struct Gui *gui, struct Item *t)
 
 static int list_rows(struct Gui *gui, struct Item *t)
 {
-	return (t->ph - 4) / 9;
+	int rows = (t->ph - 4) / LIST_ROW_H;
+	if (rows < 1)
+		rows = 1;	/* the scroller divides by it */
+	return rows;
 }
 
 static void old_draw_item(struct Gui *gui, struct Item *t)
@@ -472,10 +494,10 @@ static void old_draw_item(struct Gui *gui, struct Item *t)
 		fill(gui, 0, t->px + 2, t->py + 2, t->pw - 20, t->ph - 4);
 		for (i = 0; i < rows && t->top + i < t->nlines; i++)
 		{
-			int y = t->py + 2 + i * 9;
+			int y = t->py + 2 + i * LIST_ROW_H;
 			BOOL sel = t->top + i == t->selected;
 			if (sel)
-				fill(gui, gui->fill_pen, t->px + 2, y, t->pw - 20, 9);
+				fill(gui, gui->fill_pen, t->px + 2, y, t->pw - 20, LIST_ROW_H);
 			put_text(gui, sel ? gui->fill_text_pen : gui->text_pen, t->px + 4, y + 1,
 				t->lines[t->top + i], t->pw - 24);
 		}
@@ -488,8 +510,9 @@ static void old_update_scroller(struct Gui *gui, struct Item *t)
 	int rows = list_rows(gui, t), total = t->nlines > rows ? t->nlines : rows;
 	UWORD body = (UWORD)((ULONG)MAXBODY * rows / total);
 	UWORD pot = t->nlines > rows ? (UWORD)((ULONG)MAXPOT * t->top / (t->nlines - rows)) : 0;
-	/* ModifyProp(), not NewModifyProp(), which 1.3 doesn't have */
-	ModifyProp(&t->scroller, gui->win, NULL, t->prop.Flags, 0, pot, MAXBODY, body);
+	/* NewModifyProp() (since 1.2) with 1: ModifyProp() would draw all
+	   the gadgets after this one again too */
+	NewModifyProp(&t->scroller, gui->win, NULL, t->prop.Flags, 0, pot, MAXBODY, body, 1);
 }
 
 static void old_make_gadgets(struct Gui *gui)
@@ -523,8 +546,6 @@ static void old_make_gadgets(struct Gui *gui)
 			t->itext.LeftEdge = (t->pw - 8 * (int)strlen(t->label)) / 2;
 			t->itext.TopEdge = (t->ph - 8) / 2;
 			g->GadgetText = &t->itext;
-			if (t->disabled)
-				g->Flags |= GFLG_DISABLED;
 			t->gad = g;
 			break;
 		case GUI_CYCLE:
@@ -533,8 +554,8 @@ static void old_make_gadgets(struct Gui *gui)
 			t->gad = g;
 			break;
 		case GUI_CHECKBOX:
-			g->Width = 26;
-			bevel(gui, t, 0, 0, 26, t->ph, FALSE);
+			g->Width = CHECK_W;
+			bevel(gui, t, 0, 0, CHECK_W, t->ph, FALSE);
 			g->GadgetRender = &t->light;
 			g->Flags = GFLG_GADGHNONE;
 			g->Activation = GACT_RELVERIFY | GACT_TOGGLESELECT;
@@ -561,8 +582,9 @@ static void old_make_gadgets(struct Gui *gui)
 				t->si.LongInt = t->number;
 			}
 			t->si.Buffer = (UBYTE *)t->text;
-			t->si.UndoBuffer = (UBYTE *)t->undo;
-			t->si.MaxChars = t->it.kind == GUI_INTEGER ? 11 :
+			t->si.UndoBuffer = (UBYTE *)gui->undo;
+			/* MaxChars counts the 0 at the end */
+			t->si.MaxChars = t->it.kind == GUI_INTEGER ? INT_CHARS + 1 :
 				(t->it.max > 0 && t->it.max < TEXT_LEN ? t->it.max + 1 : TEXT_LEN);
 			g->SpecialInfo = &t->si;
 			t->gad = g;
@@ -632,11 +654,18 @@ struct Gui *gui_open(const char *title, const struct GuiItem *items, int nitems,
 	struct Gui *gui;
 	int i, maxx = 0, maxy = 0, inner_w, inner_h, bl, br, bt, bb, sw, sh;
 
-	if (nitems > MAX_ITEMS)
+	if (nitems < 0)
 		return NULL;
 	gui = (struct Gui *)calloc(1, sizeof(struct Gui));
 	if (!gui)
 		return NULL;
+	/* As many items as the window has (at least one, for calloc()) */
+	gui->items = (struct Item *)calloc(nitems > 0 ? nitems : 1, sizeof(struct Item));
+	if (!gui->items)
+	{
+		free(gui);
+		return NULL;
+	}
 	gui->title = title;
 	gui->n = nitems;
 	for (i = 0; i < nitems; i++)
@@ -737,7 +766,7 @@ struct Gui *gui_open(const char *title, const struct GuiItem *items, int nitems,
 			t->it.h * gui->step - (gui->step - gui->rh) : gui->rh;
 		right = t->px + t->pw;
 		if (t->it.kind == GUI_CHECKBOX)
-			right = t->px + 26 + 8 + text_width(gui, t->label);
+			right = t->px + CHECK_W + 8 + text_width(gui, t->label);
 		if (right > maxx)
 			maxx = right;
 		if (t->py + t->ph > maxy)
@@ -788,6 +817,8 @@ struct Gui *gui_open(const char *title, const struct GuiItem *items, int nitems,
 			{
 				nm[k].nm_Type = menus[k].type == GUI_MENU_TITLE ? NM_TITLE : NM_ITEM;
 				nm[k].nm_Label = menus[k].type == GUI_MENU_BAR ? NM_BARLABEL : (STRPTR)menus[k].label;
+				/* nm_CommKey is a string, but only its first
+				   character counts: this points at the one char */
 				nm[k].nm_CommKey = menus[k].key ? (STRPTR)&menus[k].key : NULL;
 				nm[k].nm_Flags = 0;
 				nm[k].nm_MutualExclude = 0;
@@ -864,6 +895,7 @@ void gui_close(struct Gui *gui)
 	}
 	for (i = 0; i < gui->n; i++)
 		free_nodes(&gui->items[i]);
+	free(gui->items);
 	if (gui->font)
 		CloseFont(gui->font);
 	if (gui->convert_keys)
@@ -912,7 +944,8 @@ static BOOL handle_key(struct Gui *gui, UWORD code, UWORD qual, struct GuiEvent 
 	for (i = 0; i < gui->n; i++)
 	{
 		struct Item *t = &gui->items[i];
-		if (t->shortcut != c || t->disabled)
+		/* (c 0 is no key: the items without a shortcut have 0) */
+		if (c == 0 || t->shortcut != c || t->disabled)
 			continue;
 		switch (t->it.kind)
 		{
@@ -940,7 +973,8 @@ static BOOL handle_key(struct Gui *gui, UWORD code, UWORD qual, struct GuiEvent 
 			return FALSE;
 		}
 	}
-	set_event(ev, GUI_EV_KEY, 0, (UBYTE)code);
+	/* The character, and the qualifiers (e.g. Shift) above it */
+	set_event(ev, GUI_EV_KEY, 0, ((LONG)qual << 16) | (UBYTE)code);
 	return TRUE;
 }
 
@@ -960,7 +994,7 @@ static void area_event(struct Item *t, int mx, int my, struct GuiEvent *ev)
 
 static BOOL old_list_click(struct Gui *gui, struct Item *t, int mx, int my, struct GuiEvent *ev)
 {
-	int row = (my - t->py - 2) / 9;
+	int row = (my - t->py - 2) / LIST_ROW_H;
 	if (row < 0 || row >= list_rows(gui, t) || t->top + row >= t->nlines)
 		return FALSE;
 	t->selected = t->top + row;
@@ -988,7 +1022,7 @@ BOOL gui_event(struct Gui *gui, struct GuiEvent *ev)
 	{
 		ULONG cls;
 		UWORD code, qual;
-		APTR addr;
+		APTR addr, dead_keys = NULL;
 		int mx, my;
 		BOOL got = FALSE;
 
@@ -1001,6 +1035,10 @@ BOOL gui_event(struct Gui *gui, struct GuiEvent *ev)
 		addr = im->IAddress;
 		mx = im->MouseX;
 		my = im->MouseY;
+		/* For a raw key, IAddress points at the keys before it (for dead
+		   keys); that belongs to Intuition, so it is read before replying */
+		if (cls == IDCMP_RAWKEY && gui->convert_keys && addr)
+			dead_keys = *(APTR *)addr;
 		if (gui->gt)
 			GT_ReplyIMsg(im);
 		else
@@ -1034,7 +1072,7 @@ BOOL gui_event(struct Gui *gui, struct GuiEvent *ev)
 					ie.ie_Class = IECLASS_RAWKEY;
 					ie.ie_Code = code;
 					ie.ie_Qualifier = qual;
-					ie.ie_EventAddress = addr ? *(APTR *)addr : NULL;
+					ie.ie_EventAddress = dead_keys;
 					if (RawKeyConvert(&ie, (STRPTR)buf, sizeof(buf), NULL) == 1)
 						got = handle_key(gui, buf[0], qual, ev);
 					break;
@@ -1086,6 +1124,12 @@ BOOL gui_event(struct Gui *gui, struct GuiEvent *ev)
 			if (cls == IDCMP_MOUSEMOVE)
 			{
 				int i;
+				if (gui->drag_area && !(qual & IEQUALIFIER_LEFTBUTTON))
+				{
+					/* The button went up unseen (SELECTUP got lost) */
+					gui->drag_area = NULL;
+					ReportMouse(FALSE, gui->win);
+				}
 				if (gui->drag_area)
 				{
 					area_event(gui->drag_area, mx, my, ev);
@@ -1187,19 +1231,29 @@ BOOL gui_event(struct Gui *gui, struct GuiEvent *ev)
 void gui_set_text(struct Gui *gui, UWORD id, const char *text)
 {
 	struct Item *t = find(gui, id);
+	int len = TEXT_LEN - 1;
 	if (!t)
 		return;
-	strncpy(t->text, text ? text : "", TEXT_LEN - 1);
-	t->text[TEXT_LEN - 1] = 0;
+	/* A 1.3 string gadget edits this text itself: no longer than it takes */
+	if (!gui->gt && t->it.kind == GUI_STRING && t->si.MaxChars > 0)
+		len = t->si.MaxChars - 1;
+	strncpy(t->text, text ? text : "", len);
+	t->text[len] = 0;
 	if (gui->gt)
 	{
-		if (t->it.kind == GUI_STRING)
+		if (!t->gad)
+			;	/* no gadgets (out of memory): only kept */
+		else if (t->it.kind == GUI_STRING)
 			GT_SetGadgetAttrs(t->gad, gui->win, NULL, GTST_String, (ULONG)t->text, TAG_DONE);
 		else
 			GT_SetGadgetAttrs(t->gad, gui->win, NULL, GTTX_Text, (ULONG)t->text, TAG_DONE);
 	}
 	else if (t->it.kind == GUI_STRING)
+	{
+		/* The cursor and the scrolling, from the start of the new text */
+		t->si.BufferPos = t->si.DispPos = 0;
 		RefreshGList(t->gad, gui->win, NULL, 1);
+	}
 	else
 		old_draw_item(gui, t);
 }
@@ -1211,11 +1265,15 @@ void gui_set_number(struct Gui *gui, UWORD id, LONG n)
 		return;
 	t->number = n;
 	if (gui->gt)
-		GT_SetGadgetAttrs(t->gad, gui->win, NULL, GTIN_Number, n, TAG_DONE);
+	{
+		if (t->gad)
+			GT_SetGadgetAttrs(t->gad, gui->win, NULL, GTIN_Number, n, TAG_DONE);
+	}
 	else
 	{
-		sprintf(t->text, "%ld", n);
+		sprintf(t->text, "%ld", n);	/* at most INT_CHARS */
 		t->si.LongInt = n;
+		t->si.BufferPos = t->si.DispPos = 0;
 		RefreshGList(t->gad, gui->win, NULL, 1);
 	}
 }
@@ -1227,7 +1285,10 @@ void gui_set_check(struct Gui *gui, UWORD id, BOOL on)
 		return;
 	t->check = on;
 	if (gui->gt)
-		GT_SetGadgetAttrs(t->gad, gui->win, NULL, GTCB_Checked, on, TAG_DONE);
+	{
+		if (t->gad)
+			GT_SetGadgetAttrs(t->gad, gui->win, NULL, GTCB_Checked, on, TAG_DONE);
+	}
 	else
 	{
 		if (on)
@@ -1250,7 +1311,9 @@ void gui_set_cycle(struct Gui *gui, UWORD id, const char **labels, int n, int ac
 	t->active = active < 0 || active >= n ? 0 : active;
 	if (gui->gt)
 	{
-		if (same)
+		if (!t->gad)
+			;	/* no gadgets (out of memory): only kept */
+		else if (same)
 			GT_SetGadgetAttrs(t->gad, gui->win, NULL, GTCY_Active, t->active, TAG_DONE);
 		else if (GadToolsBase->lib_Version >= 39)
 			GT_SetGadgetAttrs(t->gad, gui->win, NULL,
@@ -1267,7 +1330,8 @@ void gui_set_list(struct Gui *gui, UWORD id, const char **lines, int n, int sele
 	struct Item *t = find(gui, id);
 	if (!t)
 		return;
-	if (gui->gt)
+	/* The list view lets go of the old lines before they are freed */
+	if (gui->gt && t->gad)
 		GT_SetGadgetAttrs(t->gad, gui->win, NULL, GTLV_Labels, ~0, TAG_DONE);
 	t->lines = lines;
 	t->nlines = n;
@@ -1277,9 +1341,10 @@ void gui_set_list(struct Gui *gui, UWORD id, const char **lines, int n, int sele
 	if (gui->gt)
 	{
 		make_nodes(t);
-		GT_SetGadgetAttrs(t->gad, gui->win, NULL, GTLV_Labels, (ULONG)&t->list,
-			GTLV_Selected, t->selected < 0 ? ~0 : t->selected,
-			GTLV_MakeVisible, t->selected < 0 ? 0 : t->selected, TAG_DONE);
+		if (t->gad)
+			GT_SetGadgetAttrs(t->gad, gui->win, NULL, GTLV_Labels, (ULONG)&t->list,
+				GTLV_Selected, t->selected < 0 ? ~0 : t->selected,
+				GTLV_MakeVisible, t->selected < 0 ? 0 : t->selected, TAG_DONE);
 	}
 	else
 	{
@@ -1293,6 +1358,17 @@ void gui_set_list(struct Gui *gui, UWORD id, const char **lines, int n, int sele
 	}
 }
 
+/* 1.3: OnGadget() draws the gadget again, but over the ghosting pattern:
+   clear that first */
+static void old_enable(struct Gui *gui, struct Gadget *g)
+{
+	struct RastPort *rp = gui->win->RPort;
+	SetAPen(rp, 0);
+	SetDrMd(rp, JAM1);
+	RectFill(rp, g->LeftEdge, g->TopEdge, g->LeftEdge + g->Width - 1, g->TopEdge + g->Height - 1);
+	OnGadget(g, gui->win, NULL);
+}
+
 void gui_disable(struct Gui *gui, UWORD id, BOOL off)
 {
 	struct Item *t = find(gui, id);
@@ -1300,21 +1376,26 @@ void gui_disable(struct Gui *gui, UWORD id, BOOL off)
 		return;
 	t->disabled = off;
 	if (gui->gt)
-		GT_SetGadgetAttrs(t->gad, gui->win, NULL, GA_Disabled, off, TAG_DONE);
+	{
+		if (t->gad)
+			GT_SetGadgetAttrs(t->gad, gui->win, NULL, GA_Disabled, off, TAG_DONE);
+	}
 	else if (t->gad)
 	{
 		if (off)
+		{
 			OffGadget(t->gad, gui->win, NULL);
+			if (t->it.kind == GUI_LIST)
+				OffGadget(&t->scroller, gui->win, NULL);
+		}
 		else
 		{
-			/* OnGadget() draws the gadget again, but over the ghosting
-			   pattern: clear that first */
-			struct Gadget *g = t->gad;
-			struct RastPort *rp = gui->win->RPort;
-			SetAPen(rp, 0);
-			SetDrMd(rp, JAM1);
-			RectFill(rp, g->LeftEdge, g->TopEdge, g->LeftEdge + g->Width - 1, g->TopEdge + g->Height - 1);
-			OnGadget(t->gad, gui->win, NULL);
+			old_enable(gui, t->gad);
+			if (t->it.kind == GUI_LIST)
+				old_enable(gui, &t->scroller);
+			/* What is drawn here (a cycle's choice, a tick, the lines
+			   of a list) was cleared with the ghosting */
+			old_draw_item(gui, t);
 		}
 	}
 }
@@ -1351,6 +1432,65 @@ int gui_get_cycle(struct Gui *gui, UWORD id)
 	return t ? t->active : 0;
 }
 
+/* Workbench 1.3: AutoRequest() shows an IntuiText as one line, and if the
+   requester is wider than the screen, it shows an alert instead. So the
+   text becomes a chain of IntuiTexts, one for each line ('\n'), cut to fit
+   the screen. Returns the first; *width and *height are the requester's
+   size (at least min_w wide). The lines are kept in static buffers. */
+#define REQ_LINES	10
+#define REQ_COLS	80	/* 640 pixels of topaz 8 */
+#define REQ_LINE_H	9
+
+static struct IntuiText req_itext[REQ_LINES];
+static char req_line[REQ_LINES][REQ_COLS + 1];
+
+static struct IntuiText *old_req_body(const char *text, int min_w, int *width, int *height)
+{
+	struct Screen wb;
+	int sw = 640, cols, n = 0, longest = 0;
+
+	if (GetScreenData((APTR)&wb, sizeof(wb), WBENCHSCREEN, NULL))
+		sw = wb.Width;
+	/* 48 pixels: the borders and margins around the text */
+	cols = (sw - 48) / 8;
+	if (cols > REQ_COLS)
+		cols = REQ_COLS;
+	for (;;)
+	{
+		const char *end = strchr(text, '\n');
+		int len = end ? end - text : strlen(text);
+		struct IntuiText *it = &req_itext[n];
+		if (len > cols)
+			len = cols;
+		memcpy(req_line[n], text, len);
+		req_line[n][len] = 0;
+		if (len > longest)
+			longest = len;
+		it->FrontPen = 0;
+		it->BackPen = 1;
+		it->DrawMode = JAM2;
+		it->LeftEdge = 16;
+		it->TopEdge = 8 + n * REQ_LINE_H;
+		it->ITextFont = &topaz8;
+		it->IText = (UBYTE *)req_line[n];
+		it->NextText = NULL;
+		if (n > 0)
+			req_itext[n - 1].NextText = it;
+		n++;
+		/* the next line, if any (not after a '\n' at the end) */
+		if (!end || !end[1] || n == REQ_LINES)
+			break;
+		text = end + 1;
+	}
+	*width = 8 * longest + 48;
+	if (*width < min_w)
+		*width = min_w;
+	if (*width > sw)
+		*width = sw;
+	*height = 45 + n * REQ_LINE_H;	/* one line: 54 */
+	return &req_itext[0];
+}
+
 void gui_message(struct Gui *gui, const char *text)
 {
 	struct Window *w = gui ? gui->win : NULL;
@@ -1367,9 +1507,11 @@ void gui_message(struct Gui *gui, const char *text)
 	}
 	else
 	{
-		struct IntuiText body = { 0, 1, JAM2, 16, 8, NULL, (UBYTE *)text, NULL };
 		struct IntuiText ok = { 0, 1, JAM2, 6, 3, NULL, (UBYTE *)"OK", NULL };
-		AutoRequest(w, &body, NULL, &ok, 0, 0, 8 * strlen(text) + 48, 54);
+		struct IntuiText *body;
+		int width, height;
+		body = old_req_body(text, 0, &width, &height);
+		AutoRequest(w, body, NULL, &ok, 0, 0, width, height);
 	}
 }
 
@@ -1392,16 +1534,17 @@ BOOL gui_ask(struct Gui *gui, const char *text, const char *buttons)
 		/* AutoRequest() takes two buttons: the text before and after '|' */
 		static char yes[32], no[32];
 		const char *bar = strchr(buttons, '|');
-		struct IntuiText body = { 0, 1, JAM2, 16, 8, NULL, (UBYTE *)text, NULL };
 		struct IntuiText t_yes = { 0, 1, JAM2, 6, 3, NULL, (UBYTE *)yes, NULL };
 		struct IntuiText t_no = { 0, 1, JAM2, 6, 3, NULL, (UBYTE *)no, NULL };
+		struct IntuiText *body;
 		int n = bar ? bar - buttons : strlen(buttons);
-		int width = 8 * strlen(text) + 48;
+		int width, height;
 		strncpy(yes, buttons, n < 31 ? n : 31);
 		yes[n < 31 ? n : 31] = 0;
 		strncpy(no, bar ? bar + 1 : "Cancel", 31);
 		no[31] = 0;
-		return AutoRequest(w, &body, &t_yes, &t_no, 0, 0, width < 240 ? 240 : width, 54);
+		body = old_req_body(text, 240, &width, &height);
+		return AutoRequest(w, body, &t_yes, &t_no, 0, 0, width, height);
 	}
 }
 
@@ -1430,7 +1573,7 @@ void gui_set_slider(struct Gui *gui, UWORD id, LONG level, LONG max)
 	{
 		UWORD body = max > 0 ? (UWORD)(MAXBODY / (max + 1)) : MAXBODY;
 		UWORD pot = max > 0 ? (UWORD)((ULONG)MAXPOT * level / max) : 0;
-		ModifyProp(t->gad, gui->win, NULL, t->prop.Flags, pot, 0, body, MAXBODY);
+		NewModifyProp(t->gad, gui->win, NULL, t->prop.Flags, pot, 0, body, MAXBODY, 1);
 	}
 }
 
