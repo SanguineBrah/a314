@@ -1225,7 +1225,15 @@ void action_set_date(struct DosPacket *dp)
 	req->minute = ds->ds_Minute;
 	req->tick = ds->ds_Tick;
 
+	// A name too long for the request buffer is refused
 	int nlen = *name;
+	if (sizeof(struct SetDateRequest) + nlen > REQ_RES_BUF_SIZE)
+	{
+		dp->dp_Res1 = DOSFALSE;
+		dp->dp_Res2 = ERROR_OBJECT_TOO_LARGE;
+		reply_packet(dp);
+		return;
+	}
 	memcpy(req->name, name, nlen + 1);
 
 	write_req_and_wait_for_res(sizeof(struct SetDateRequest) + nlen);
