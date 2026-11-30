@@ -348,7 +348,9 @@ static void move_all(struct List *from, struct List *to)
 // pending any more: the frames that were with the Pi are lost (as on a
 // glitch of a real network), their buffers are free again, and the device
 // connects to the ethernet service again, every two seconds until it is
-// there (or the device is closed). FALSE if it is to shut down instead.
+// there (or the device is closed, or put offline: then connection_lost
+// stays set, and going online again connects). FALSE if it is to shut
+// down instead.
 static BOOL reconnect(ULONG shutdown_sigmask)
 {
 	move_all(&et_rbuf_pending_list, &et_rbuf_free_list);
@@ -362,6 +364,8 @@ static BOOL reconnect(ULONG shutdown_sigmask)
 			break;
 		if (SetSignal(0, 0) & shutdown_sigmask)
 			return FALSE;
+		if (want_offline)
+			return TRUE;
 		Delay(100);
 	}
 
