@@ -62,19 +62,27 @@ Then restart the Amiga (or run `AddDataTypes REFRESH`).
   a phone doesn't need tens of megabytes on the Amiga.
   - The size can be changed with Pictures in the A314 drawer in Prefs (it
     is the environment variable `A314/PictureSize`).
+  - If the Amiga hasn't enough free memory for a picture of that size
+    (chip memory on Workbench 3.0 and 3.1), it is made smaller still.
   - HEIC and AVIF are scaled smoothly by libheif; the other formats take
     the nearest pixel.
 - **Long sounds:** a sound is kept in the Amiga's memory, so a long one is
-  cut short to what half of the largest free block holds (at most 16 MB
-  for each channel). For music, an MHI player such as AmigaAMP with
-  [mhia314.library](../mhi) is better.
+  cut short to what half of the largest free block holds (in stereo, a
+  quarter for each channel; at most 16 MB for each channel). For music,
+  an MHI player such as AmigaAMP with [mhia314.library](../mhi) is
+  better.
 - **Animations:** animated WebP and JPEG XL files show their first picture.
 - **Files only:** only files can be shown or played, not data from the
   clipboard.
 - **Safety:** each file is decoded in a process of its own on the Pi, with
   limits on its memory and time, so that a damaged or hostile file can't
   harm the Pi or other files. Pictures with more pixels than the Pi has
-  memory for (up to 100 million) are refused.
+  memory for are refused: the limit is one pixel for every 48 bytes of
+  the Pi's memory, at most about 90 million (about 11 million on a Pi
+  with 512 MB, such as a Pi Zero, and 22 million with 1 GB).
+- **Several at once:** the Pi decodes two files at a time, and up to two
+  more wait for their turn. Any more, or one that would wait too long,
+  fail as "not available"; opening the file again later works.
 - **Descriptors:** they are made by
   [make_descriptors.py](make_descriptors.py). Their names end in "(A314)",
   so that they don't replace a descriptor of another datatype for the same

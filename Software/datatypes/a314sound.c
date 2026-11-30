@@ -49,6 +49,7 @@ struct Library *DataTypesBase;
 struct Library *A314Base;
 
 #define CLASS_NAME	"a314sound.datatype"
+#define VERSION_STRING	CLASS_NAME " 1.1 (30.11.2026)"
 
 #define RATE		22050		/* samples a second, at most */
 #define MAX_CHANNEL	(16 * 1024 * 1024)	/* bytes for each channel, at most */
@@ -66,7 +67,8 @@ struct ClassBase
 };
 
 const char library_name[] = CLASS_NAME;
-const char id_string[] = CLASS_NAME " 1.0 (25.11.2026)";
+const char id_string[] = VERSION_STRING;
+const char version_tag[] = "$VER: " VERSION_STRING;	/* for the Version command */
 
 static ULONG set_attrs(Object *obj, ULONG tag1, ...)
 {
@@ -95,11 +97,12 @@ static LONG load(struct ClassBase *base, Object *obj)
 	char *q;
 	LONG err;
 
-	get_attrs(obj, DTA_SourceType, (ULONG)&source, DTA_Handle, (ULONG)&fh, TAG_DONE);
+	/* The VoiceHeader too, with every version: it is what is saved
+	   (MultiView's Save As writes it as the 8SVX header) */
+	get_attrs(obj, DTA_SourceType, (ULONG)&source, DTA_Handle, (ULONG)&fh,
+		SDTA_VoiceHeader, (ULONG)&vh, TAG_DONE);
 	if (source != DTST_FILE || !fh)
 		return ERROR_OBJECT_WRONG_TYPE;
-	if (v44)
-		get_attrs(obj, SDTA_VoiceHeader, (ULONG)&vh, TAG_DONE);
 
 	/* The file, to the Pi */
 	err = dt_start(&job, &base->a314_ior.a314_Request, fh);
@@ -108,7 +111,8 @@ static LONG load(struct ClassBase *base, Object *obj)
 	c = &job->conn;
 	err = DTERROR_INVALID_DATA;
 
-	/* At most half of the largest free block for each channel */
+	/* At most half of the largest free block in all: a quarter for each
+	   channel with two (V44), half with one */
 	wanted = v44 ? 2 : 1;
 	maxbytes = AvailMem(memtype | MEMF_LARGEST) >> wanted;	/* shift: no division */
 	if (maxbytes > MAX_CHANNEL)
@@ -161,7 +165,7 @@ static LONG load(struct ClassBase *base, Object *obj)
 	for (;;)
 	{
 		ULONG ch, off, n;
-		if (!send_line(c, put_str((char *)c->out, "NEXT")) || !(p = get_line(c, WAIT_SECONDS)))
+		if (!(p = dt_next(job)))
 			goto out;
 		if (starts_with(p, "DONE", &p))
 			break;
@@ -322,7 +326,7 @@ static struct Library *init_library(__reg("a6") struct ExecBase *sys_base, __reg
 	base->lib.lib_Node.ln_Name = (char *)library_name;
 	base->lib.lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
 	base->lib.lib_Version = 1;
-	base->lib.lib_Revision = 0;
+	base->lib.lib_Revision = 1;
 	base->lib.lib_IdString = (APTR)id_string;
 
 	DOSBase = (struct DosLibrary *)OpenLibrary(DOSNAME, 39);

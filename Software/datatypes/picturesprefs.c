@@ -5,10 +5,12 @@
  * pictures are made smaller on the Pi, to save memory on the Amiga. The
  * setting is the environment variable A314/PictureSize ("<width>
  * <height>"); Use sets it in ENV:, Save also in ENVARC:, as the
- * Workbench's own preferences editors do.
+ * Workbench's own preferences editors do. The default is the datatype's:
+ * smaller with picture.datatype before V43 (Workbench 3.0, 3.1).
  *
  * The window is made by a314gui (gadtools.library on 2.04 and later).
- * Only needs Kickstart/Workbench 1.3 (the datatype itself needs 3.0).
+ * It opens on Kickstart/Workbench 1.3, but Save needs ENVARC: (Workbench
+ * 2.0 and later), and the datatype itself needs 3.0.
  */
 
 #include <exec/types.h>
@@ -28,9 +30,8 @@
 #include <string.h>
 
 #include "../prefs/a314gui.h"
+#include "picturesize.h"
 
-#define DEFAULT_W	1280
-#define DEFAULT_H	1024
 #define MIN_SIZE	16
 #define MAX_SIZE	8192
 
@@ -57,6 +58,7 @@ extern struct WBStartup *_WBenchMsg;
 
 static struct Gui *gui = NULL;
 static BOOL quit = FALSE;
+static LONG default_w = DEFAULT_W_V40, default_h = DEFAULT_H_V40;
 
 static const struct GuiItem items[] =
 {
@@ -105,8 +107,8 @@ static void load_setting(const char *dir, LONG *w, LONG *h)
 	BPTR fh;
 	LONG n;
 
-	*w = DEFAULT_W;
-	*h = DEFAULT_H;
+	*w = default_w;
+	*h = default_h;
 	sprintf(path, "%sA314/PictureSize", dir);
 	me->pr_WindowPtr = (APTR)-1;
 	fh = Open((STRPTR)path, MODE_OLDFILE);
@@ -151,6 +153,19 @@ static BOOL write_setting(const char *dir, LONG w, LONG h)
 	return TRUE;
 }
 
+/* The default is the one the datatype uses: larger when picture.datatype
+   takes 24-bit pixels (V43) */
+static void find_default(void)
+{
+	struct Library *lib = OpenLibrary((STRPTR)"datatypes/picture.datatype", PICTURE_V43);
+	if (lib)
+	{
+		CloseLibrary(lib);
+		default_w = DEFAULT_W;
+		default_h = DEFAULT_H;
+	}
+}
+
 static LONG limit(LONG v)
 {
 	return v < MIN_SIZE ? MIN_SIZE : v > MAX_SIZE ? MAX_SIZE : v;
@@ -193,6 +208,7 @@ int main(void)
 		goto cleanup;
 	}
 
+	find_default();
 	load_setting("ENV:", &start_w, &start_h);
 	gui = gui_open("A314 Pictures Preferences", items, sizeof(items) / sizeof(items[0]), menus);
 	if (!gui)
@@ -231,7 +247,7 @@ int main(void)
 				quit = TRUE;
 				break;
 			case ID_DEFAULTS:
-				show(DEFAULT_W, DEFAULT_H);
+				show(default_w, default_h);
 				break;
 			case ID_LAST_SAVED:
 				load_setting("ENVARC:", &w, &h);

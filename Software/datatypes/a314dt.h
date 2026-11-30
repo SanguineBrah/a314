@@ -41,7 +41,8 @@ struct DtJob
 	struct Conn conn;
 	ULONG a314buf;			/* A314 address of the buffer */
 	UBYTE *tmp;			/* BUF_SIZE bytes of Amiga memory */
-	BOOL buf_given;			/* the Pi knows the buffer's address */
+	BOOL next_pending;		/* a NEXT is unanswered: the Pi may still
+					   write into the buffer */
 };
 
 /* Calls a BOOPSI dispatcher hook (a0 hook, a2 object, a1 message), as
@@ -71,6 +72,10 @@ const char *get_line(struct Conn *c, ULONG secs);
 /* Connects to the Pi and sends it the file; *job is set even on an error,
    and must be given to dt_end(). Returns 0, or an error for IoErr(). */
 LONG dt_start(struct DtJob **job, struct IORequest *a314, BPTR fh);
+
+/* Asks the Pi for the next block (NEXT); returns its answer, or NULL on
+   an error or time-out */
+const char *dt_next(struct DtJob *job);
 
 /* Ends the connection and frees what dt_start() allocated */
 void dt_end(struct DtJob *job);

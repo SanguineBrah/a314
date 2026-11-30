@@ -102,7 +102,7 @@ BOOL starts_with(const char *p, const char *word, const char **rest)
 
 
 
-void a314_cmd(struct Conn *c, struct A314_IORequest *ior, UWORD cmd, UBYTE *buf, WORD len)
+static void a314_cmd(struct Conn *c, struct A314_IORequest *ior, UWORD cmd, UBYTE *buf, WORD len)
 {
 	ior->a314_Request.io_Command = cmd;
 	ior->a314_Request.io_Error = 0;
@@ -114,7 +114,7 @@ void a314_cmd(struct Conn *c, struct A314_IORequest *ior, UWORD cmd, UBYTE *buf,
 
 /* Waits for ior, for up to secs seconds; FALSE on a time-out (ior is
    then still pending) */
-BOOL wait_io(struct Conn *c, struct IORequest *ior, ULONG secs)
+static BOOL wait_io(struct Conn *c, struct IORequest *ior, ULONG secs)
 {
 	c->timer->tr_node.io_Command = TR_ADDREQUEST;
 	c->timer->tr_time.tv_secs = secs;
@@ -138,13 +138,13 @@ BOOL wait_io(struct Conn *c, struct IORequest *ior, ULONG secs)
 	}
 }
 
-void start_read(struct Conn *c)
+static void start_read(struct Conn *c)
 {
 	a314_cmd(c, c->read, A314_READ, c->in, sizeof(c->in) - 1);
 	c->read_pending = TRUE;
 }
 
-BOOL conn_open(struct IORequest *a314, struct Conn *c)
+static BOOL conn_open(struct IORequest *a314, struct Conn *c)
 {
 	struct timeval tv;
 
@@ -189,7 +189,7 @@ BOOL conn_open(struct IORequest *a314, struct Conn *c)
 }
 
 /* Returns FALSE if the Pi didn't answer something in time */
-BOOL conn_close(struct Conn *c)
+static BOOL conn_close(struct Conn *c)
 {
 	if (c->connected)
 	{
@@ -285,7 +285,6 @@ LONG dt_start(struct DtJob **jobp, struct IORequest *a314, BPTR fh)
 
 	q = put_num(put_str((char *)c->out, "BUF "), job->a314buf);
 	*q++ = ' ';
-	job->buf_given = TRUE;
 	if (!send_line(c, put_num(q, BUF_SIZE)) ||
 		!send_line(c, put_num(put_str((char *)c->out, "FILE "), size)))
 		return DTERROR_INVALID_DATA;
@@ -307,14 +306,29 @@ LONG dt_start(struct DtJob **jobp, struct IORequest *a314, BPTR fh)
 	return 0;
 }
 
+const char *dt_next(struct DtJob *job)
+{
+	struct Conn *c = &job->conn;
+	const char *p;
+
+	/* Until the answer is here, the Pi may write into the buffer */
+	job->next_pending = TRUE;
+	if (!send_line(c, put_str((char *)c->out, "NEXT")) || !(p = get_line(c, WAIT_SECONDS)))
+		return NULL;
+	job->next_pending = FALSE;
+	return p;
+}
+
 void dt_end(struct DtJob *job)
 {
 	if (!job)
 		return;
-	/* After a time-out the Pi may still write into the buffer (a request
-	   it hadn't answered yet), so then it is left allocated: 32 KB lost,
-	   rather than other memory overwritten. */
-	if (!conn_close(&job->conn) && job->buf_given)
+	/* The Pi only writes into the buffer when it answers NEXT. If a NEXT
+	   wasn't answered in time, the Pi may still write into it, so then it
+	   is left allocated: 32 KB lost, rather than other memory overwritten.
+	   After any other time-out (such as a DECODE that took too long) it is
+	   freed as usual. */
+	if (!conn_close(&job->conn) && job->next_pending)
 		job->a314buf = INVALID_A314_ADDRESS;
 	if (job->a314buf != INVALID_A314_ADDRESS)
 		FreeMemA314(job->a314buf, BUF_SIZE);

@@ -42,8 +42,9 @@
 # Pi -> Amiga:
 #   TAKEN                   the DATA was read
 #   INFO <w> <h> <file w> <file h> <format>   decoded; NEXT for the data
-#   ERR <code> <text>       code: 2000 unknown format, 2008 bad data,
-#                           2009 not available (no library), 103 too large
+#   ERR <code> <text>       code: 2000 unknown format, 2008 bad data or an
+#                           unexpected command, 2009 not available (no
+#                           library, or too many files at once), 103 too large
 #   PAL <n>                 n colours (r, g, b) are in the buffer
 #   ROWS <y> <n>            rows y to y + n - 1 are in the buffer
 #   SINFO <rate> <channels> <length> <period> <file rate> <seconds> <format>
@@ -55,6 +56,8 @@
 # A row is never larger than the buffer: if it would be, the answer to
 # DECODE is ERR.
 
+import array
+import contextlib
 import ctypes
 import ctypes.util
 import errno
@@ -65,6 +68,7 @@ import resource
 import select
 import signal
 import struct
+import sys
 import tempfile
 import time
 
@@ -78,11 +82,14 @@ SERVICE_NAME = 'datatypes'
 
 MAX_FILE = 64 * 1024 * 1024
 MAX_LINE = 251
-DECODE_SECONDS = 45             # the Amiga waits 60
+DECODE_SECONDS = 45             # the Amiga waits 60 from sending DECODE
 MAX_CHILDREN = 2                # decodings at once; others wait
+MAX_WAITING = 2                 # waiting decodings; more are told "busy"
+QUEUE_SECONDS = 15              # the longest a decoding waits for a child
 PHYS_MEM = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
 # Decoding takes several times the size of the picture in memory; a
-# child may use at most half of the Pi's memory
+# child may use at most half of the Pi's memory (on top of what it has
+# from this process when it starts)
 CHILD_MEM = min(PHYS_MEM // 2, 2 << 30)
 MAX_PIXELS = min(100 * 1000 * 1000, CHILD_MEM // 24)
 
@@ -115,6 +122,36 @@ def check_size(w, h):
         raise DecodeError(DTERROR_INVALID_DATA, 'bad picture size')
     if w * h > MAX_PIXELS:
         raise DecodeError(ERROR_NO_FREE_STORE, 'picture too large (%dx%d)' % (w, h))
+
+
+@contextlib.contextmanager
+def data_file(data, suffix):
+    # A file name through which a library that only reads files (libtiff,
+    # libsndfile) can read data. The file is in memory (memfd_create(),
+    # Linux), so nothing is written to the SD card; failing that, it is a
+    # temporary file. Either is gone once the with block ends, so open the
+    # file within it (the library keeps it open as long as it needs).
+    fd = None
+    if hasattr(os, 'memfd_create'):
+        try:
+            fd = os.memfd_create('datatypes')
+        except OSError:
+            pass
+    if fd is not None:
+        try:
+            with open(fd, 'wb', closefd=False) as f:
+                f.write(data)
+            yield '/proc/self/fd/%d' % fd
+        finally:
+            os.close(fd)
+        return
+    fd, path = tempfile.mkstemp(suffix=suffix)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        yield path
+    finally:
+        os.unlink(path)
 
 
 # ---------------------------------------------------------------------------
@@ -355,16 +392,11 @@ def decode_tiff(data, maxw, maxh):
     lib.TIFFReadRGBAImageOriented.argtypes = [vp, ctypes.c_uint32, ctypes.c_uint32, vp, ctypes.c_int, ctypes.c_int]
     TIFFTAG_IMAGEWIDTH, TIFFTAG_IMAGELENGTH, ORIENTATION_TOPLEFT = 256, 257, 1
 
-    # libtiff reads files, so the data goes into a temporary one, which is
-    # deleted as soon as libtiff has it open (so that nothing is left behind
-    # if this process is killed)
-    fd, path = tempfile.mkstemp(suffix='.tif')
-    try:
-        with os.fdopen(fd, 'wb') as f:
-            f.write(data)
+    # libtiff reads files: the data goes into one that is gone as soon as
+    # libtiff has it open (so that nothing is left behind if this process
+    # is killed)
+    with data_file(data, '.tif') as path:
         tif = lib.TIFFOpen(path.encode(), b'r')
-    finally:
-        os.unlink(path)
     if not tif:
         raise DecodeError(DTERROR_INVALID_DATA, 'bad TIFF data')
     try:
@@ -424,14 +456,9 @@ def sndfile_blocks(data):
     lib.sf_readf_float.restype = ctypes.c_int64
     lib.sf_readf_float.argtypes = [vp, vp, ctypes.c_int64]
     lib.sf_close.argtypes = [vp]
-    fd, path = tempfile.mkstemp(suffix='.snd')
-    try:
-        with os.fdopen(fd, 'wb') as f:
-            f.write(data)
-        info = SfInfo()
+    info = SfInfo()
+    with data_file(data, '.snd') as path:
         snd = lib.sf_open(path.encode(), SFM_READ, ctypes.byref(info))
-    finally:
-        os.unlink(path)
     if not snd:
         return
     try:
@@ -559,7 +586,6 @@ def decode_sound(data, rate, channels, maxbytes, clock):
     # seconds, format). The file is decoded, resampled and made 8-bit a
     # block at a time, until maxbytes have been made for each channel, so
     # that only the result is kept, never the whole file.
-    import array
     fmt = detect_sound(data)
     if fmt is None:
         raise DecodeError(DTERROR_UNKNOWN_DATATYPE, 'not a sound this service knows')
@@ -603,10 +629,22 @@ def decode_sound(data, rate, channels, maxbytes, clock):
     return out_rate, out_ch, chans, period, src_rate, frames // src_rate, fmt
 
 
+def mono_mix(x, y):
+    # One mono sample from a left and a right one (signed 8-bit, as bytes)
+    return (((x ^ 0x80) + (y ^ 0x80)) >> 1) ^ 0x80
+
+
+# The mono sample for every pair of stereo samples, looked up by the pair
+# read as a 16-bit number (in this machine's byte order)
+if sys.byteorder == 'little':
+    MONO_MIX = bytes(mono_mix(i & 0xff, i >> 8) for i in range(65536))
+else:
+    MONO_MIX = bytes(mono_mix(i >> 8, i & 0xff) for i in range(65536))
+
+
 def convert(rs, block, ch, res_ch, out_ch, out, maxbytes, last):
     # One block: to at most two channels, resampled, 8-bit, into out.
     # Returns True when out is full.
-    import array
     if ch > 2:
         a = array.array('f')
         a.frombytes(block)
@@ -619,8 +657,8 @@ def convert(rs, block, ch, res_ch, out_ch, out, maxbytes, last):
         parts = [b8[0::2], b8[1::2]]
     elif res_ch == 2:
         # Mono from stereo, at the lower rate
-        l, r = b8[0::2], b8[1::2]
-        parts = [bytes((((x ^ 0x80) + (y ^ 0x80)) >> 1) ^ 0x80 for x, y in zip(l, r))]
+        pairs = array.array('H', b8[:len(b8) & ~1])
+        parts = [bytes(map(MONO_MIX.__getitem__, pairs))]
     else:
         parts = [b8]
     for c, part in zip(out, parts):
@@ -743,12 +781,26 @@ def child_sound(data, args, fd):
     except MemoryError:
         out = [struct.pack('=BI', 1, ERROR_NO_FREE_STORE) + b'not enough memory on the Pi']
     except Exception as e:
+        logger.exception('Decoding failed')
         out = [struct.pack('=BI', 1, DTERROR_INVALID_DATA) + ('cannot decode: %s' % e).encode('latin-1', 'replace')[:200]]
     for part in out:
         view = memoryview(part)
         while view:
             n = os.write(fd, view)
             view = view[n:]
+
+
+def data_size():
+    # The size of this process's data (VmData, which RLIMIT_DATA limits);
+    # a child starts with the parent's
+    try:
+        with open('/proc/self/status') as f:
+            for line in f:
+                if line.startswith('VmData:'):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
 
 
 def child(data, args, fd, close_fds):
@@ -758,7 +810,8 @@ def child(data, args, fd, close_fds):
             os.close(f)
         except OSError:
             pass
-    resource.setrlimit(resource.RLIMIT_DATA, (CHILD_MEM, CHILD_MEM))
+    limit = data_size() + CHILD_MEM
+    resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
     resource.setrlimit(resource.RLIMIT_CPU, (DECODE_SECONDS, DECODE_SECONDS + 5))
     if args[0] == 'sound':
         child_sound(data, args[1:], fd)
@@ -772,6 +825,7 @@ def child(data, args, fd, close_fds):
     except MemoryError:
         out = [struct.pack('=BI', 1, ERROR_NO_FREE_STORE) + b'not enough memory on the Pi']
     except Exception as e:
+        logger.exception('Decoding failed')
         out = [struct.pack('=BI', 1, DTERROR_INVALID_DATA) + ('cannot decode: %s' % e).encode('latin-1', 'replace')[:200]]
     for part in out:
         view = memoryview(part)
@@ -802,6 +856,7 @@ class Job(object):
         self.deadline = 0
         self.mode = 'rgb'
         self.waiting = None         # a DECODE or SOUND waiting for a free child
+        self.asked = 0              # when that DECODE or SOUND came
         self.sound = None           # [bytes for each channel] of a sound
         self.pos = (0, 0)           # (channel, offset) of the next PCM
 
@@ -828,17 +883,37 @@ class Job(object):
                 self.data += self.service.read_mem(self.buf[0], n)
             self.send('TAKEN')
         elif cmd == 'DECODE' and len(args) >= 3 and isinstance(args[0], int) and isinstance(args[1], int) \
-                and self.buf and self.pid is None:
+                and self.buf and self.pid is None and self.waiting is None:
             colours = args[3] if len(args) > 3 and isinstance(args[3], int) else 256
-            self.waiting = ('picture', max(16, args[0]), max(16, args[1]), args[2], colours)
-            self.service.start_waiting()
-        elif cmd == 'SOUND' and len(args) == 4 and nums and self.buf and self.pid is None:
-            self.waiting = ('sound', args[0], max(1, min(2, args[1])), args[2], args[3])
-            self.service.start_waiting()
+            self.wait(('picture', max(16, args[0]), max(16, args[1]), args[2], colours))
+        elif cmd == 'SOUND' and len(args) == 4 and nums and self.buf and self.pid is None \
+                and self.waiting is None:
+            self.wait(('sound', args[0], max(1, min(2, args[1])), args[2], args[3]))
         elif cmd == 'NEXT' and self.pid is None and self.waiting is None:
             self.next_block()
         else:
+            # Answered all the same, so that the Amiga doesn't wait for an
+            # answer that never comes
             logger.warning('Unexpected command %r', line[:40])
+            self.send('ERR %d unexpected command' % DTERROR_INVALID_DATA)
+
+    def wait(self, what):
+        # A decoding, started when a child is free. The Amiga waits for
+        # the answer from when it asked, so a decoding that would wait too
+        # long is refused at once: "not available" (DTERROR_NOT_AVAILABLE),
+        # the nearest datatypes error to "busy, try again later".
+        if self.service.waiting_count() >= MAX_WAITING:
+            self.send('ERR %d busy' % DTERROR_NOT_AVAILABLE)
+            return
+        self.waiting = what
+        self.asked = time.monotonic()
+        self.service.start_waiting()
+
+    def waited_too_long(self, now):
+        # Refuses a waiting decoding that couldn't start in time
+        if self.waiting is not None and now > self.asked + QUEUE_SECONDS:
+            self.waiting = None
+            self.send('ERR %d busy' % DTERROR_NOT_AVAILABLE)
 
     def start_decode(self):
         if self.waiting[0] == 'sound':
@@ -866,7 +941,8 @@ class Job(object):
         os.set_blocking(r, False)
         self.pid, self.pipe = pid, r
         self.result = bytearray()
-        self.deadline = time.monotonic() + DECODE_SECONDS + 5
+        # From when the Amiga asked, which may have been a while ago
+        self.deadline = self.asked + DECODE_SECONDS + 5
 
     def child_output(self):
         # Reads what the child has written; True when it has finished
@@ -973,7 +1049,7 @@ class Job(object):
             self.pid = self.pipe = None
 
 
-class PictureService(object):
+class DatatypesService(object):
     def __init__(self):
         self.a314d = A314d(SERVICE_NAME)
         self.jobs = {}
@@ -981,6 +1057,9 @@ class PictureService(object):
         # Loaded once here, so that every child has them already
         for name in ('webp', 'webpdemux', 'heif', 'jxl', 'tiff', 'sndfile', 'mpg123', 'samplerate'):
             load(name)
+
+    def waiting_count(self):
+        return sum(1 for j in self.jobs.values() if j.waiting is not None)
 
     def start_waiting(self):
         # Starts waiting decodings while there are free children
@@ -1053,10 +1132,11 @@ class PictureService(object):
                 if j.pid is not None and now > j.deadline:
                     j.finish_decode(timed_out=True)
                     self.start_waiting()
+                j.waited_too_long(now)
 
 
 if __name__ == '__main__':
-    service = PictureService()
+    service = DatatypesService()
     logger.info('%s service is running', SERVICE_NAME)
     try:
         service.run()

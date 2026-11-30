@@ -16,8 +16,8 @@
  *
  * Pictures larger than the size in the environment variable
  * A314/PictureSize ("<width> <height>", set with Prefs/A314/Pictures;
- * default 1280 1024, or 640 512 with picture.datatype V40) are made
- * smaller on the Pi, to save memory on the Amiga.
+ * default 1280 1024, or 640 512 with picture.datatype V40), or larger
+ * than the free memory allows, are made smaller on the Pi.
  *
  * Datatypes need Kickstart/Workbench 3.0 or later.
  */
@@ -47,6 +47,7 @@
 #include "../a314device/a314.h"
 #include "../a314device/proto_a314.h"
 #include "a314dt.h"
+#include "picturesize.h"
 
 #define SysBase (*(struct ExecBase **)4)
 
@@ -57,11 +58,7 @@ struct Library *DataTypesBase;
 struct Library *A314Base;
 
 #define CLASS_NAME	"a314picture.datatype"
-
-#define DEFAULT_W	1280
-#define DEFAULT_H	1024
-#define DEFAULT_W_V40	640		/* smaller for 3.0/3.1: chip RAM bitmap */
-#define DEFAULT_H_V40	512
+#define VERSION_STRING	CLASS_NAME " 1.1 (30.11.2026)"
 
 struct ClassBase
 {
@@ -74,7 +71,8 @@ struct ClassBase
 };
 
 const char library_name[] = CLASS_NAME;
-const char id_string[] = CLASS_NAME " 1.0 (25.11.2026)";
+const char id_string[] = VERSION_STRING;
+const char version_tag[] = "$VER: " VERSION_STRING;	/* for the Version command */
 
 /* ---------------------------------------------------------------------- */
 /* Loading                                                                */
@@ -112,6 +110,25 @@ static void wanted_size(ULONG *w, ULONG *h, BOOL v43)
 		*w = maxw;
 	if (*h > 32767)
 		*h = 32767;
+}
+
+/* Makes maxw x maxh smaller, keeping its proportions, until that many
+   pixels of 'bytes' bytes each fit in half of the largest free block of
+   this type of memory (the rest is for the picture on the screen); FALSE
+   if not even a small picture fits. No overflow: maxw * maxh * bytes is
+   at most 32768 * 32767 * 1 or (BUF_SIZE / 3) * 32767 * 4. */
+static BOOL fit_memory(ULONG *maxw, ULONG *maxh, ULONG bytes, ULONG memtype)
+{
+	ULONG avail = AvailMem(memtype | MEMF_LARGEST) >> 1;
+	while (*maxw * *maxh * bytes > avail)
+	{
+		/* The Pi never makes a picture smaller than 16 x 16 */
+		if (*maxw < 32 || *maxh < 32)
+			return FALSE;
+		*maxw -= *maxw >> 3;
+		*maxh -= *maxh >> 3;
+	}
+	return TRUE;
 }
 
 /* Planar bitmap rows from chunky pixels (for picture.datatype V40) */
@@ -153,7 +170,8 @@ static LONG load(struct ClassBase *base, struct IClass *cl, Object *obj)
 	ULONG source = 0, maxw, maxh, w, h, a314buf;
 	BPTR fh = 0;
 	UBYTE *tmp;
-	BOOL v43 = base->super_base->lib_Version >= 43;
+	BOOL v43 = base->super_base->lib_Version >= PICTURE_V43;
+	BOOL got_pal = FALSE;
 	const char *p;
 	char *q;
 	LONG err;
@@ -173,8 +191,15 @@ static LONG load(struct ClassBase *base, struct IClass *cl, Object *obj)
 	a314buf = job->a314buf;
 	err = DTERROR_INVALID_DATA;
 
-	/* Decoding */
+	/* Decoding, no larger than the memory allows: with V43
+	   picture.datatype's pixel buffer (3 or 4 bytes a pixel, depending on
+	   its version), before V43 a bitmap of 8 planes in chip memory */
 	wanted_size(&maxw, &maxh, v43);
+	if (!(v43 ? fit_memory(&maxw, &maxh, 4, MEMF_ANY) : fit_memory(&maxw, &maxh, 1, MEMF_CHIP)))
+	{
+		err = ERROR_NO_FREE_STORE;
+		goto out;
+	}
 	q = put_num(put_str((char *)c->out, "DECODE "), maxw);
 	*q++ = ' ';
 	q = put_num(q, maxh);
@@ -213,7 +238,9 @@ static LONG load(struct ClassBase *base, struct IClass *cl, Object *obj)
 	else
 	{
 		bmh->bmh_Depth = 8;
-		bm = AllocBitMap(w, h, 8, BMF_CLEAR, NULL);
+		/* BMF_STANDARD: a planar bitmap in chip memory, as written
+		   below, even with a graphics card's AllocBitMap() */
+		bm = AllocBitMap(w, h, 8, BMF_CLEAR | BMF_STANDARD, NULL);
 		if (!bm)
 		{
 			err = ERROR_NO_FREE_STORE;
@@ -224,10 +251,15 @@ static LONG load(struct ClassBase *base, struct IClass *cl, Object *obj)
 	/* The palette (V40) and the rows */
 	for (;;)
 	{
-		if (!send_line(c, put_str((char *)c->out, "NEXT")) || !(p = get_line(c, WAIT_SECONDS)))
+		if (!(p = dt_next(job)))
 			goto out;
 		if (starts_with(p, "DONE", &p))
+		{
+			/* Before V43 the picture needs its palette */
+			if (!v43 && !got_pal)
+				goto out;
 			break;
+		}
 		if (starts_with(p, "PAL", &p) && !v43)
 		{
 			ULONG n = get_num(&p);
@@ -253,6 +285,7 @@ static LONG load(struct ClassBase *base, struct IClass *cl, Object *obj)
 				cregs[3 * i + 1] = tmp[3 * i + 1] * 0x01010101;
 				cregs[3 * i + 2] = tmp[3 * i + 2] * 0x01010101;
 			}
+			got_pal = TRUE;
 		}
 		else if (starts_with(p, "ROWS", &p))
 		{
@@ -261,7 +294,7 @@ static LONG load(struct ClassBase *base, struct IClass *cl, Object *obj)
 			ULONG row = w * bpp;
 			/* Written so that nothing can overflow: h <= 32767 and
 			   row <= BUF_SIZE (checked at INFO), so n * row fits */
-			if (n == 0 || n > h || y > h - n || n * row > BUF_SIZE)
+			if (n == 0 || n > h || y > h - n || n * row > BUF_SIZE || (!v43 && !got_pal))
 				goto out;
 			ReadMemA314(tmp, a314buf, n * row);
 			if (v43)
@@ -275,8 +308,14 @@ static LONG load(struct ClassBase *base, struct IClass *cl, Object *obj)
 				m.pbpa_Top = y;
 				m.pbpa_Width = w;
 				m.pbpa_Height = n;
-				/* No return value is documented for this method */
-				do_super_method(cl, obj, (Msg)&m);
+				/* The result isn't documented, but is 0 when the
+				   pixels weren't taken (no memory for the pixel
+				   buffer), which would leave the picture blank */
+				if (!do_super_method(cl, obj, (Msg)&m))
+				{
+					err = ERROR_NO_FREE_STORE;
+					goto out;
+				}
 			}
 			else
 				chunky_to_planar(bm, tmp, y, n, w);
@@ -410,7 +449,7 @@ static struct Library *init_library(__reg("a6") struct ExecBase *sys_base, __reg
 	base->lib.lib_Node.ln_Name = (char *)library_name;
 	base->lib.lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
 	base->lib.lib_Version = 1;
-	base->lib.lib_Revision = 0;
+	base->lib.lib_Revision = 1;
 	base->lib.lib_IdString = (APTR)id_string;
 
 	DOSBase = (struct DosLibrary *)OpenLibrary(DOSNAME, 39);

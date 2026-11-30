@@ -83,7 +83,7 @@ ${BIN}/C/A314shd: a314device/a314.h a314sh/a314shd.c
 DT_COMMON=a314device/a314.h a314device/proto_a314.h datatypes/romtag.asm datatypes/a314dt.c datatypes/a314dt.h
 
 all: ${BIN}/Classes/DataTypes/a314picture.datatype
-${BIN}/Classes/DataTypes/a314picture.datatype: ${DT_COMMON} datatypes/a314picture.c
+${BIN}/Classes/DataTypes/a314picture.datatype: ${DT_COMMON} datatypes/a314picture.c datatypes/picturesize.h
 	mkdir -p ${BIN}/Classes/DataTypes ${BIN}/Devs/DataTypes
 	${VC} datatypes/romtag.asm datatypes/a314picture.c datatypes/a314dt.c -O3 -nostdlib -o ${BIN}/Classes/DataTypes/a314picture.datatype -lamiga
 	cp datatypes/DataTypes/* ${BIN}/Devs/DataTypes/
@@ -95,6 +95,6 @@ ${BIN}/Classes/DataTypes/a314sound.datatype: ${DT_COMMON} datatypes/a314sound.c
 	cp datatypes/DataTypes/* ${BIN}/Devs/DataTypes/
 
 all: ${BIN}/Prefs/A314/Pictures
-${BIN}/Prefs/A314/Pictures: datatypes/picturesprefs.c prefs/a314gui.c prefs/a314gui.h datatypes/Pictures.info ${BIN}/Prefs/A314.info
+${BIN}/Prefs/A314/Pictures: datatypes/picturesprefs.c datatypes/picturesize.h prefs/a314gui.c prefs/a314gui.h datatypes/Pictures.info ${BIN}/Prefs/A314.info
 	${VC} datatypes/picturesprefs.c prefs/a314gui.c -lamiga -o ${BIN}/Prefs/A314/Pictures
 	cp datatypes/Pictures.info ${BIN}/Prefs/A314/Pictures.info
