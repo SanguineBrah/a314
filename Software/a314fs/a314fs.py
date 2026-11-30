@@ -697,6 +697,8 @@ def process_set_date(key, name, days, mins, ticks):
     try:
         mtime = dmt_to_mtime(days, mins, ticks)
         os.utime(path, (os.stat(path).st_atime, mtime))
+    except PermissionError:
+        return struct.pack('>HH', 0, ERROR_WRITE_PROTECTED)
     except OSError:
         return struct.pack('>HH', 0, ERROR_OBJECT_NOT_FOUND)
     return struct.pack('>HH', 1, 0)
