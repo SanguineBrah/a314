@@ -34,11 +34,15 @@ for the same device.
 
 `/etc/opt/a314/usbbridge.conf` selects which of the Pi's USB devices the Amiga
 gets. Each filter matches a vendor id and a product id, in hex; `*` matches
-any. Hubs are never passed through.
+any. The first filter that matches decides; one with `"deny": true` keeps the
+device for the Pi (for example an RTL-SDR dongle used by a service there),
+even if a later filter lets everything else through. Hubs are never passed
+through.
 
     {
         "port_count": 4,
         "filters": [
+            {"comment": "RTL-SDR stays with the Pi", "vid": "0bda", "pid": "2838", "deny": true},
             {"comment": "Logitech Unifying receiver", "vid": "046d", "pid": "c52b"}
         ]
     }

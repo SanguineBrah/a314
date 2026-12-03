@@ -389,11 +389,13 @@ class UsbBridgeService:
 
     # ---- filtering ----
     def matches_filter(self, vid, pid):
+        # The first filter that matches decides: the Amiga gets the device,
+        # unless that filter has "deny": true (to keep a device for the Pi)
         for f in self.filters:
             fv = f.get('vid', '*')
             fp = f.get('pid', '*')
             if (fv == '*' or fv == f"{vid:04x}") and (fp == '*' or fp == f"{pid:04x}"):
-                return True
+                return not f.get('deny', False)
         return False
 
     # ---- A314 memory ----

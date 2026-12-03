@@ -21,6 +21,8 @@ def main():
     with open(conf_file) as f:
         filters = json.load(f).get('filters', [{'vid': '*', 'pid': '*'}])
 
+    # The first filter that matches decides, as in usbbridge: a "deny"
+    # filter skips the rest, so the device keeps its usual permissions
     print(f'# Generated from {conf_file} by udev-rules.py')
     for f in filters:
         rule = RULE_PREFIX
@@ -30,7 +32,11 @@ def main():
             rule += f', ATTR{{idVendor}}=="{vid}"'
         if pid != '*':
             rule += f', ATTR{{idProduct}}=="{pid}"'
-        print(f'{rule}, GROUP="{group}", MODE="0660"')
+        if f.get('deny', False):
+            print(f'{rule}, GOTO="a314usb_end"')
+        else:
+            print(f'{rule}, GROUP="{group}", MODE="0660", GOTO="a314usb_end"')
+    print('LABEL="a314usb_end"')
 
 
 if __name__ == '__main__':
