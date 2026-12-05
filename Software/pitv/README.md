@@ -1,16 +1,16 @@
 # PiTV
 
 PiTV plays films and TV from a [Jellyfin](https://jellyfin.org) server on
-the Amiga, in HAM6 (4096 colours) at up to 25 frames a second, with the
-sound through PiAudio. The Raspberry Pi does all of the work: it gets
+the Amiga, in HAM6 (4096 colours) at up to 25 frames a second (30 on an
+NTSC Amiga), with the sound through PiAudio. The Raspberry Pi does all of the work: it gets
 the video from the server, decodes it and turns each frame into HAM6.
 
 ## How it works
 
 - The Jellyfin server transcodes the item to a small H.264 stream, which
   `ffmpeg` on the Pi decodes: the picture scaled to the Amiga's 4:3
-  screen (letterboxed) at 25 frames a second, the sound to PiAudio's
-  format.
+  screen (letterboxed) at the rate the frames are shown at (see below),
+  the sound to PiAudio's format.
 - `pitvham` chooses 16 colours for each frame (median cut, with colour 0
   black for the border), then gives each pixel the nearest of those
   colours or of the three HAM changes of red, green or blue, carrying the

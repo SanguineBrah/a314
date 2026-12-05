@@ -69,6 +69,8 @@ in the Amiga.
 
 - [*a314sh*](Software/a314sh) lets you run AmigaDOS commands from the Raspberry Pi. Its Amiga-side daemon keeps a persistent shell context and returns command output and status to the Pi.
 
+- [*PiTV*](Software/pitv) plays films and TV from a [Jellyfin](https://jellyfin.org) server on the Amiga in HAM6, with the sound through PiAudio. The RPi gets, decodes and converts the video, and writes the frames straight into the shared chip memory.
+
 ## What could it potentially be used for in the future?
 
 Here are some services that we have considered but not gotten around to implement:
