@@ -22,9 +22,8 @@ CONF_FILE = '/etc/opt/a314/scsi.conf'
 # Wire protocol (matches a314scsi_protocol.h).
 REQ_FMT = '>BBBB16sBBHII'   # kind,unit,cdb_len,rsv,cdb,dir,pad,rsv,data_length,address
 RES_FMT = '>BBBBBBHI'       # kind,status,sense_key,asc,ascq,pad,rsv,actual_length
-EVT_FMT = '>BB10x'          # kind,unit
 CMD_RES = 2
-EVT_CHANGED = 3
+CMD_POLL = 4    # the Amiga asks which units changed (it is never told unasked)
 
 # How often the hdf files are checked for removal or replacement.
 MEDIA_CHECK_SECS = 2.0
@@ -206,6 +205,8 @@ class ScsiService(object):
         self.units: Dict[int, Unit] = {}
         self.reload_pending = False
         self.next_media_check = 0.0
+        # Units changed since the Amiga last asked (CMD_POLL), as a bit mask
+        self.changed_mask = 0
 
         # Pending bulk transfers awaiting a314 memory completion.
         self.mem_write_queue = []   # (stream_id, status, sense_key, asc, ascq, actual)
@@ -238,16 +239,17 @@ class ScsiService(object):
                     changed.append(unit)
         self.check_media(changed)
 
-    # Check every hdf; tell the Amiga which units changed (it then asks them).
+    # Check every hdf, and note the units that changed for the Amiga's next
+    # CMD_POLL (it then asks them). Nothing is sent unasked: a program such as
+    # WHDLoad may have taken over the Amiga.
     def check_media(self, changed=None):
         changed = list(changed or [])
         for unit, u in self.units.items():
             if u.refresh() and unit not in changed:
                 changed.append(unit)
-        if changed and self.current_stream_id is not None:
-            for unit in changed:
-                logger.info('Unit %d changed', unit)
-                self.a314d.send_data(self.current_stream_id, struct.pack(EVT_FMT, EVT_CHANGED, unit))
+        for unit in changed:
+            logger.info('Unit %d changed', unit)
+            self.changed_mask |= 1 << unit
 
     # --- SCSI CDB execution --------------------------------------------------
 
@@ -401,6 +403,11 @@ class ScsiService(object):
         kind, unit, cdb_len, _, cdb, direction, _, _, data_length, address = struct.unpack(REQ_FMT, data)
         cdb = cdb[:cdb_len]
 
+        if kind == CMD_POLL:
+            self.reply(stream_id, STATUS_GOOD, 0, 0, 0, self.changed_mask)
+            self.changed_mask = 0
+            return
+
         u = self.units.get(unit)
         if u is None:
             self.reply(stream_id, STATUS_CHECK_CONDITION, SENSE_ILLEGAL_REQUEST, ASC_LUN_NOT_SUPPORTED, 0, 0)
@@ -464,6 +471,8 @@ class ScsiService(object):
         if ptype == self.a314d.MSG_CONNECT:
             if payload == SERVICE_NAME.encode() and self.current_stream_id is None:
                 logger.info('Amiga connected to scsi service')
+                # The Amiga asks every unit when it connects
+                self.changed_mask = 0
                 self.current_stream_id = stream_id
                 self.a314d.send_connect_response(stream_id, 0)
             else:
