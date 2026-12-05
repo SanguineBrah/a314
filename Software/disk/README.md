@@ -61,6 +61,13 @@ or `ro` (or `-` if the drive is empty) and the disk image:
 
 `echo status | nc localhost 23890`
 
+The Pi doesn't tell the Amiga of an insert or eject straight away:
+a314disk.device asks for changes every two seconds, so the Amiga sees one
+within two seconds. The Pi never sends anything unasked, so it keeps quiet
+while a program such as WHDLoad has taken over the machine. (An
+a314disk.device from before this asks for nothing; the service notices, and
+then tells it of changes straight away as before.)
+
 ## Mounting the drive
 
 On Workbench 2.0 and later, copy the files from `DOSDrivers` (`PD0` to `PD3`,
