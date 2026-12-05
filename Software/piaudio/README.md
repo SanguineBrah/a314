@@ -17,7 +17,7 @@ From the Workbench, change the icon's `(AHI)` ToolType to `AHI` (in the icon's I
 
 piaudio uses the sound hardware (its two Paula channels, or the AHI unit) only while the Pi plays something. After two seconds of silence it lets go of it, so that other programs, such as a module player, can play; when the Pi plays something again, piaudio takes the hardware back if it is free. It never takes Paula channels from another program: if one is using them, the Pi's sound is left out until they are free, and a program that starts while the Pi is playing gets the channels and piaudio waits.
 
-The file *.asoundrc* should be stored in `/home/pi` on the RPi. Most programs that play audio on the RPi can then be used. One such program is mpg123, which is started as:
+Copy the file *.asoundrc* to the home directory of the user on the RPi that plays the sound (as `~/.asoundrc`). Most programs that play audio on the RPi can then be used. One such program is mpg123, which is started as:
 ```
 mpg123 -a amiga song.mp3
 ```
