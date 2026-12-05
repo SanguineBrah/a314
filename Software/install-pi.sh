@@ -33,6 +33,7 @@ install_common() {
 	install mhi/mhi.py /opt/a314
 	install piserial/piserial.py /opt/a314
 	install datatypes/datatypes.py /opt/a314
+	install prefs/a314prefs.py /opt/a314
 	install a314sh/a314sh.py /usr/local/bin/a314sh
 	install usbhardware/usbbridge.py /opt/a314
 	install usbhardware/usb_protocol.py /opt/a314
@@ -54,6 +55,9 @@ install_common() {
 	# Keep Logitech receivers out of DJ mode
 	install -m644 usbhardware/a314usb-blacklist.conf /etc/modprobe.d
 	[ -f /etc/opt/a314/piradio.conf ] || modinstall piradio/piradio.conf /etc/opt/a314
+	# The Disks tool in Prefs/A314 changes these (through a314prefs.py,
+	# which runs as the A314 user)
+	chown ${A314_USER}:${A314_GROUP} /etc/opt/a314/disk.conf /etc/opt/a314/scsi.conf
 
 	# Add shared directory for a314fs
 	sudo -u $A314_USER mkdir -p ${A314_HOME}/a314shared

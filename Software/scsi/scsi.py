@@ -471,6 +471,9 @@ class ScsiService(object):
         if ptype == self.a314d.MSG_CONNECT:
             if payload == SERVICE_NAME.encode() and self.current_stream_id is None:
                 logger.info('Amiga connected to scsi service')
+                # Again at each start of the Amiga, so that changes to the
+                # units take effect then
+                self.load_config()
                 # The Amiga asks every unit when it connects
                 self.changed_mask = 0
                 self.current_stream_id = stream_id

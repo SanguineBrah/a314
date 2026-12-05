@@ -33,6 +33,11 @@ ${BIN}/L/a314fs: a314device/a314.h a314device/proto_a314.h a314fs/messages.h a31
 	dd if=${BIN}/L/a314fs bs=1 skip=28 count=4 of=${BIN}/L/a314fs seek=32 conv=notrunc
 	rm ${BIN}/L/a314fs.asm
 
+all: ${BIN}/Devs/DOSDrivers/PD0
+${BIN}/Devs/DOSDrivers/PD0: disk/DOSDrivers/PD0 disk/DOSDrivers/PD1 disk/DOSDrivers/PD2 disk/DOSDrivers/PD3
+	mkdir -p ${BIN}/Devs/DOSDrivers
+	cp disk/DOSDrivers/PD? disk/DOSDrivers/PD?.info ${BIN}/Devs/DOSDrivers/
+
 ${BIN}/Devs/MountList: a314fs/a314fs-mountlist disk/Mountlist
 	cat a314fs/a314fs-mountlist disk/Mountlist > ${BIN}/Devs/MountList
 
@@ -120,3 +125,7 @@ all: ${BIN}/Prefs/A314/Pictures
 ${BIN}/Prefs/A314/Pictures: datatypes/picturesprefs.c datatypes/picturesize.h prefs/a314gui.c prefs/a314gui.h datatypes/Pictures.info ${BIN}/Prefs/A314.info
 	${VC} datatypes/picturesprefs.c prefs/a314gui.c -lamiga -o ${BIN}/Prefs/A314/Pictures
 	cp datatypes/Pictures.info ${BIN}/Prefs/A314/Pictures.info
+all: ${BIN}/Prefs/A314/Disks
+${BIN}/Prefs/A314/Disks: a314device/a314.h prefs/disksprefs.c prefs/a314gui.c prefs/a314gui.h prefs/Disks.info ${BIN}/Prefs/A314.info
+	${VC} prefs/disksprefs.c prefs/a314gui.c -lamiga -o ${BIN}/Prefs/A314/Disks
+	cp prefs/Disks.info ${BIN}/Prefs/A314/Disks.info
