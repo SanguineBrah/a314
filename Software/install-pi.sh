@@ -24,9 +24,7 @@ install_common() {
 	install disk/disk.py /opt/a314
 	install scsi/scsi.py /opt/a314
 	install ethernet/ethernet.py /opt/a314
-	install hid/hid.py /opt/a314
 	install remote-mouse/remote-mouse.py /opt/a314
-	install videoplayer/videoplayer.py /opt/a314
 	install pistats/pistats.py /opt/a314
 	install a314sh/a314shd.py /opt/a314
 	install a314sh/a314sh.py /usr/local/bin/a314sh

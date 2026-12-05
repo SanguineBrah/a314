@@ -55,15 +55,9 @@ You may also launch Interactive applications using the pi command, such as `pi m
 
 - [*RemoteWB*](Software/remotewb) works by moving the Workbench bitplanes over to the chip memory on the A314. This requires that the A500 has at least a 8372 Agnus. During drawing of each frame on the Amiga, the RPi reads those bitplanes, encodes them into a [GIF image](Software/bpls2gif), and transmits that image to a web browser through a web socket. The web browser in turn, returns key presses and mouse movements back to the Amiga through the same web socket. In effect, this becomes a web browser based remote control application, comparable to VNC but with near zero performance impact on the Amiga CPU!
 
-- [*VideoPlayer*](Software/videoplayer) is a simple program that displays a sequence of images on the A500 by letting the RPi write bitplanes directly to the shared memory (this again requires that the A314 memory is chip memory, and not "ranger" memory).
-
 - [*a314eth.device*](Software/ethernet) is a SANA-II driver that forwards Ethernet packets to the network interface of the RPi. Together with an Amiga TCP/IP stack this provides network access to the Amiga.
 
 - [*a314disk.device*](Software/disk) mounts an ADF or HDF file on the RPi as a disk drive on the Amiga.
-
-- [*PiHid*](Software/hid) takes input events from mouse and keyboard that are
-connected to the RPI with USB, and forwards those input events to input.device
-in the Amiga.
 
 - [*PiStats*](Software/pistats) displays live Raspberry Pi statistics on the Amiga, including per-core CPU usage, memory, kernel version, and root filesystem usage. It supports console output and graphical interfaces.
 
