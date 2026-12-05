@@ -69,9 +69,15 @@ struct DriveGeometry
 
 #define SIGB_A314               30
 #define SIGB_OP_REQ             29
+#define SIGB_TIMER              28
 
 #define SIGF_A314               (1UL << SIGB_A314)
 #define SIGF_OP_REQ             (1UL << SIGB_OP_REQ)
+#define SIGF_TIMER              (1UL << SIGB_TIMER)
+
+// The Pi never sends unasked (so that it keeps quiet while, say, WHDLoad
+// has the machine): every POLL_SECS the device asks it for changes.
+#define POLL_SECS               2
 
 #define BOOT_PRIORITY           -5
 
@@ -85,6 +91,8 @@ struct DriveGeometry
 #define MSG_INSERT_NOTIFY       5
 #define MSG_EJECT_NOTIFY        6
 #define MSG_SET_GEOMETRY        7
+#define MSG_POLL_REQ            8
+#define MSG_POLL_RES            9
 
 #define OP_RES_OK               0
 #define OP_RES_NOT_PRESENT      1
@@ -145,6 +153,13 @@ struct DiskDevice
 
     struct MsgPort op_req_mp;
     struct MsgPort a314_mp;
+    struct MsgPort timer_mp;
+
+    struct timerequest timer_req;
+    BOOL timer_open;
+    BOOL pending_timer;
+    BOOL pending_poll;
+    BOOL poll_wanted;
 
     struct A314_IORequest read_ior;
     struct A314_IORequest write_ior;
@@ -171,6 +186,7 @@ struct DiskDevice
     BOOL connection_resetted;
 
     struct RequestMsg req_msg;
+    struct RequestMsg poll_msg;
     struct ResponseMsg res_msg;
 };
 
@@ -203,7 +219,7 @@ static void send_a314_cmd(struct DiskDevice *dev, struct A314_IORequest *ior, UW
 
 static void send_request_if_possible(struct DiskDevice *dev)
 {
-    if (dev->connection_resetted || dev->pending_operation)
+    if (dev->connection_resetted || dev->pending_connect || dev->pending_operation || dev->pending_write)
         return;
 
     struct IOStdReq *ior = NULL;
@@ -259,6 +275,31 @@ static void send_request_if_possible(struct DiskDevice *dev)
     dev->pending_write = TRUE;
 }
 
+static void send_poll_if_wanted(struct DiskDevice *dev)
+{
+    if (!dev->poll_wanted || dev->pending_poll || dev->pending_write ||
+            dev->pending_connect || dev->connection_resetted)
+        return;
+
+    dev->poll_wanted = FALSE;
+    dev->poll_msg.kind = MSG_POLL_REQ;
+    send_a314_cmd(dev, &dev->write_ior, A314_WRITE, (char *)&dev->poll_msg, sizeof(struct RequestMsg));
+    dev->pending_write = TRUE;
+    dev->pending_poll = TRUE;
+}
+
+static void start_timer(struct DiskDevice *dev)
+{
+    if (!dev->timer_open || dev->pending_timer || dev->connection_resetted)
+        return;
+
+    dev->timer_req.tr_node.io_Command = TR_ADDREQUEST;
+    dev->timer_req.tr_time.tv_secs = POLL_SECS;
+    dev->timer_req.tr_time.tv_micro = 0;
+    SendIO(&dev->timer_req.tr_node);
+    dev->pending_timer = TRUE;
+}
+
 static void handle_eject_msg(struct DriveState *ds)
 {
     ds->change_num++;
@@ -305,7 +346,25 @@ static void handle_set_geometry_msg(struct DriveState *ds, struct ResponseMsg *m
 
 static void handle_response_msg(struct DiskDevice *dev)
 {
-    struct DriveState *ds = &dev->drive_states[dev->res_msg.unit];
+    struct DriveState *ds = &dev->drive_states[dev->res_msg.unit & (UNIT_COUNT - 1)];
+
+    switch (dev->res_msg.kind)
+    {
+    case MSG_EJECT_NOTIFY:
+    case MSG_INSERT_NOTIFY:
+    case MSG_SET_GEOMETRY:
+        // An answer to a poll: there may be more changes, so ask again
+        if (dev->pending_poll)
+        {
+            dev->pending_poll = FALSE;
+            dev->poll_wanted = TRUE;
+        }
+        break;
+
+    case MSG_POLL_RES:
+        dev->pending_poll = FALSE;
+        break;
+    }
 
     switch (dev->res_msg.kind)
     {
@@ -355,6 +414,12 @@ static void handle_a314_reply(struct DiskDevice *dev, struct A314_IORequest *ior
         dev->pending_connect = FALSE;
         if (ior->a314_Request.io_Error != A314_CONNECT_OK)
             dev->connection_resetted = TRUE;
+        else
+        {
+            // Ask straight away, for the disks inserted at start
+            dev->poll_wanted = TRUE;
+            start_timer(dev);
+        }
         break;
 
     case A314_READ:
@@ -391,12 +456,27 @@ static void task_main()
 {
     struct DiskDevice *dev = (struct DiskDevice *)FindTask(NULL)->tc_UserData;
 
+    dev->timer_req.tr_node.io_Message.mn_ReplyPort = &dev->timer_mp;
+    dev->timer_req.tr_node.io_Message.mn_Length = sizeof(struct timerequest);
+    dev->timer_req.tr_node.io_Message.mn_Node.ln_Type = NT_REPLYMSG;
+    dev->timer_open = OpenDevice(TIMERNAME, UNIT_VBLANK, &dev->timer_req.tr_node, 0) == 0;
+
     send_a314_cmd(dev, &dev->read_ior, A314_CONNECT, (char *)service_name, strlen(service_name));
     dev->pending_connect = TRUE;
 
     while (TRUE)
     {
-        ULONG sigs = Wait(SIGF_A314 | SIGF_OP_REQ);
+        ULONG sigs = Wait(SIGF_A314 | SIGF_OP_REQ | SIGF_TIMER);
+
+        if (sigs & SIGF_TIMER)
+        {
+            if (GetMsg(&dev->timer_mp))
+            {
+                dev->pending_timer = FALSE;
+                dev->poll_wanted = TRUE;
+                start_timer(dev);
+            }
+        }
 
         if (sigs & SIGF_A314)
         {
@@ -413,6 +493,7 @@ static void task_main()
         }
 
         send_request_if_possible(dev);
+        send_poll_if_wanted(dev);
     }
 }
 
@@ -660,6 +741,7 @@ static struct Library *init_device(__reg("a6") struct ExecBase *sys_base, __reg(
 
     init_message_port(&dev->a314_mp, SIGB_A314, &dev->task);
     init_message_port(&dev->op_req_mp, SIGB_OP_REQ, &dev->task);
+    init_message_port(&dev->timer_mp, SIGB_TIMER, &dev->task);
 
     init_a314_ioreq(&dev->read_ior, &dev->a314_mp);
 

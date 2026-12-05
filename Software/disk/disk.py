@@ -12,6 +12,7 @@ import logging
 import select
 import socket
 import struct
+import time
 from typing import Optional, Tuple, List, Dict
 
 from a314d import A314d
@@ -27,6 +28,8 @@ WRITE_TRACK_RES = 4
 INSERT_NOTIFY = 5
 EJECT_NOTIFY = 6
 SET_GEOMETRY = 7
+POLL_REQ = 8
+POLL_RES = 9
 
 OP_RES_OK = 0
 OP_RES_NOT_PRESENT = 1
@@ -35,6 +38,12 @@ OP_RES_WRITE_PROTECTED = 2
 NUM_DRIVES = 4
 
 CONF_FILE = "/etc/opt/a314/disk.conf"
+
+# The Pi never sends to the Amiga unasked: inserts, ejects and geometry
+# changes wait in a queue until the Amiga polls (POLL_REQ), which it does
+# every few seconds. An a314disk.device that does not poll (from before
+# polling) is noticed after LEGACY_SECS, and is then told straight away.
+LEGACY_SECS = 5.0
 
 class Drive(object):
     def __init__(self, unit: int):
@@ -60,6 +69,10 @@ class DiskService(object):
         self.drives = [Drive(i) for i in range(NUM_DRIVES)]
         self.auto_insert: Dict[int, Tuple[str, bool]] = {}
         self.current_stream_id: Optional[int] = None
+        self.events: List[bytes] = []
+        self.polling = False
+        self.legacy = False
+        self.connect_time = 0.0
         self.rbuf = b''
         self.mem_read_queue = []
         self.mem_write_queue = []
@@ -84,7 +97,7 @@ class DiskService(object):
         drive.filename = None
 
         if self.current_stream_id is not None:
-            self.a314d.send_data(self.current_stream_id, struct.pack('>BB', EJECT_NOTIFY, unit))
+            self.notify(struct.pack('>BB', EJECT_NOTIFY, unit))
 
         return f"Ejected disk from unit {unit}"
 
@@ -123,11 +136,34 @@ class DiskService(object):
 
         if self.current_stream_id is not None:
             if not drive.geometry_sent:
-                self.a314d.send_data(self.current_stream_id, struct.pack('>BBBBI', SET_GEOMETRY, unit, *geometry))
+                self.notify(struct.pack('>BBBBI', SET_GEOMETRY, unit, *geometry))
                 drive.geometry_sent = True
-            self.a314d.send_data(self.current_stream_id, struct.pack('>BBB', INSERT_NOTIFY, unit, 1 if writable else 0))
+            self.notify(struct.pack('>BBB', INSERT_NOTIFY, unit, 1 if writable else 0))
 
         return f"Inserted disk file '{filename}' in unit {unit}"
+
+    def notify(self, msg: bytes):
+        if self.legacy:
+            self.a314d.send_data(self.current_stream_id, msg)
+        else:
+            self.events.append(msg)
+
+    def answer_poll(self, stream_id: int):
+        # One answer per poll: the oldest change, or none. The Amiga polls
+        # again straight away after a change, until there are none left.
+        if self.events:
+            self.a314d.send_data(stream_id, self.events.pop(0))
+        else:
+            self.a314d.send_data(stream_id, struct.pack('>BB', POLL_RES, 0))
+
+    def check_legacy(self):
+        if (self.current_stream_id is not None and not self.polling and not self.legacy
+                and time.monotonic() - self.connect_time >= LEGACY_SECS):
+            logger.info('a314disk.device does not poll, telling it of changes straight away')
+            self.legacy = True
+            for msg in self.events:
+                self.a314d.send_data(self.current_stream_id, msg)
+            self.events = []
 
     boot_code = bytes([
         0x43, 0xFA, 0x00, 0x18, 0x4E, 0xAE, 0xFF, 0xA0,
@@ -183,6 +219,10 @@ class DiskService(object):
 
     def process_stream_data(self, stream_id: int, data: bytes):
         kind, unit, length, offset, address = struct.unpack('>BBHII', data)
+        if kind == POLL_REQ:
+            self.polling = True
+            self.answer_poll(stream_id)
+            return
         drive = self.drives[unit]
         if kind == READ_TRACK_REQ:
             if not drive.f:
@@ -228,6 +268,10 @@ class DiskService(object):
             if payload == SERVICE_NAME.encode() and self.current_stream_id is None:
                 logger.info('Amiga connected to disk service')
                 self.current_stream_id = stream_id
+                self.events = []
+                self.polling = False
+                self.legacy = False
+                self.connect_time = time.monotonic()
                 self.a314d.send_connect_response(stream_id, 0)
 
                 # Again at each start of the Amiga, so that changes to the
@@ -252,6 +296,7 @@ class DiskService(object):
                 raise AssertionError('EOS is not supposed to be in use')
             elif ptype == self.a314d.MSG_RESET:
                 self.current_stream_id = None
+                self.events = []
                 for i in range(4):
                     self.eject_adf(i)
                     self.drives[i].geometry_sent = False
@@ -319,9 +364,12 @@ class DiskService(object):
         while True:
             try:
                 rl = [self.a314d, self.control_server_socket] + self.control_sockets
-                rl, _, _ = select.select(rl, [], [], 10.0)
+                waiting = self.current_stream_id is not None and not self.polling and not self.legacy
+                rl, _, _ = select.select(rl, [], [], 1.0 if waiting else 10.0)
             except KeyboardInterrupt:
                 break
+
+            self.check_legacy()
 
             for s in rl:
                 if s == self.a314d:
