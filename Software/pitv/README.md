@@ -30,8 +30,8 @@ frames a second (about 1.5 MB/s) came through.
 
 ## Requirements
 
-- The trapdoor version of A314, with its memory as chip memory (as for
-  RemoteWB).
+- The trapdoor version of A314, with its memory as chip memory: the Pi
+  writes the frames there.
 - Kickstart 1.3 or later, any chipset (HAM6 is in all of them).
 - On the Pi, `ffmpeg` (`sudo apt install ffmpeg`), and a Jellyfin server
   on the network with an account for the Amiga.
