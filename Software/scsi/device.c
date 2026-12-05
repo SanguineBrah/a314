@@ -370,8 +370,10 @@ static void process_request(struct A314ScsiBase* base, struct IOStdReq* ior)
 // Processing task
 // ---------------------------------------------------------------------------
 
-// Seconds between reconnect attempts while the link is down.
+// Seconds between reconnect attempts while the link is down
 #define RESCAN_SECS 5
+// Seconds between questions to the host about medium changes while it is up
+#define POLL_SECS 2
 
 // Tell everyone who asked (TD_ADDCHANGEINT, TD_REMOVE) that the medium changed.
 static void notify_change(struct Drive* d)
@@ -535,7 +537,7 @@ static BOOL start_mounter(void)
 static void start_rescan_timer(struct A314ScsiBase* base)
 {
     base->rescantr.tr_node.io_Command = TR_ADDREQUEST;
-    base->rescantr.tr_time.tv_secs = RESCAN_SECS;
+    base->rescantr.tr_time.tv_secs = base->connected ? POLL_SECS : RESCAN_SECS;
     base->rescantr.tr_time.tv_micro = 0;
     SendIO((struct IORequest*)&base->rescantr);
     base->rescanpending = TRUE;
@@ -636,15 +638,25 @@ void task_body(void)
             {
                 a314_connect(base);
             }
+            else
+            {
+                a314_poll_changes(base);
+            }
         }
 
         process_changes(base);
 
-        if (!base->connected && !base->rescanpending)
+        if (!base->rescanpending)
         {
             start_rescan_timer(base);
         }
 
+        // A command's wait for a314port takes the signal of a timer that ends
+        // meanwhile, so don't wait for one that has already ended.
+        if (base->rescanpending && CheckIO((struct IORequest*)&base->rescantr))
+        {
+            continue;
+        }
         Wait(waitmask);
     }
 }
