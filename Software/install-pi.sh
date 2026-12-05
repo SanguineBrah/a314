@@ -28,6 +28,8 @@ install_common() {
 	install hid/hid.py /opt/a314
 	install remote-mouse/remote-mouse.py /opt/a314
 	install videoplayer/videoplayer.py /opt/a314
+	install pitv/pitv.py /opt/a314
+	cc -O2 -o /opt/a314/pitvham pitv/pitvham.c -lm
 	install pistats/pistats.py /opt/a314
 	install piwifi/piwifi.py /opt/a314
 	install a314sh/a314shd.py /opt/a314
@@ -46,6 +48,10 @@ install_common() {
 	[ -f /etc/opt/a314/a314fs.conf ] || modinstall a314fs/a314fs.conf /etc/opt/a314
 	[ -f /etc/opt/a314/disk.conf ] || modinstall disk/disk.conf /etc/opt/a314
 	[ -f /etc/opt/a314/scsi.conf ] || modinstall scsi/scsi.conf /etc/opt/a314
+	[ -f /etc/opt/a314/piradio.conf ] || modinstall piradio/piradio.conf /etc/opt/a314
+	# The Disks tool in Prefs/A314 changes these (through a314prefs.py,
+	# which runs as the A314 user)
+	chown ${A314_USER}:${A314_GROUP} /etc/opt/a314/disk.conf /etc/opt/a314/scsi.conf
 	[ -f /etc/opt/a314/usbbridge.conf ] || modinstall usbhardware/usbbridge.conf /etc/opt/a314
 
 	# Let usbbridge open the USB devices that usbbridge.conf lets through.
@@ -56,10 +62,13 @@ install_common() {
 
 	# Keep Logitech receivers out of DJ mode
 	install -m644 usbhardware/a314usb-blacklist.conf /etc/modprobe.d
-	[ -f /etc/opt/a314/piradio.conf ] || modinstall piradio/piradio.conf /etc/opt/a314
-	# The Disks tool in Prefs/A314 changes these (through a314prefs.py,
-	# which runs as the A314 user)
-	chown ${A314_USER}:${A314_GROUP} /etc/opt/a314/disk.conf /etc/opt/a314/scsi.conf
+	# pitv's settings, which PiTV saves (the Jellyfin password): for the
+	# A314 user only
+	if [ ! -f /etc/opt/a314/pitv.conf ]; then
+		echo '{}' > /etc/opt/a314/pitv.conf
+		chown ${A314_USER}:${A314_GROUP} /etc/opt/a314/pitv.conf
+		chmod 600 /etc/opt/a314/pitv.conf
+	fi
 
 	# Add shared directory for a314fs
 	sudo -u $A314_USER mkdir -p ${A314_HOME}/a314shared

@@ -78,6 +78,12 @@ ${BIN}/C/RemoteWB: a314device/a314.h a314device/proto_a314.h remotewb/remotewb.c
 ${BIN}/C/VideoPlayer: a314device/a314.h a314device/proto_a314.h videoplayer/videoplayer.c videoplayer/vblank_server.asm
 	${VC} videoplayer/videoplayer.c videoplayer/vblank_server.asm -lamiga -o ${BIN}/C/VideoPlayer
 
+all: ${BIN}/Utilities/PiTV
+${BIN}/Utilities/PiTV: a314device/a314.h a314device/proto_a314.h pitv/pitv.c videoplayer/vblank_server.asm prefs/a314gui.c prefs/a314gui.h pitv/PiTV.info
+	mkdir -p ${BIN}/Utilities
+	${VC} pitv/pitv.c prefs/a314gui.c videoplayer/vblank_server.asm -lamiga -o ${BIN}/Utilities/PiTV
+	cp pitv/PiTV.info ${BIN}/Utilities/PiTV.info
+
 ${BIN}/C/DiagA314td: diag/diag.c
 	${VC} diag/diag.c -o ${BIN}/C/DiagA314td
 
@@ -98,6 +104,7 @@ all: ${BIN}/Libs/MHI/mhia314.library
 ${BIN}/Libs/MHI/mhia314.library: a314device/a314.h a314device/proto_a314.h mhi/romtag.asm mhi/mhia314.c
 	mkdir -p ${BIN}/Libs/MHI
 	${VC} mhi/romtag.asm mhi/mhia314.c -O3 -nostdlib -o ${BIN}/Libs/MHI/mhia314.library -lamiga
+
 all: ${BIN}/Devs/a314serial.device
 ${BIN}/Devs/a314serial.device: a314device/a314.h piserial/romtag.asm piserial/device.c
 	${VC} piserial/romtag.asm piserial/device.c -O3 -nostdlib -o ${BIN}/Devs/a314serial.device -lamiga
@@ -106,6 +113,7 @@ all: ${BIN}/Prefs/A314/Serial
 ${BIN}/Prefs/A314/Serial: a314device/a314.h piserial/serialprefs.c prefs/a314gui.c prefs/a314gui.h piserial/Serial.info ${BIN}/Prefs/A314.info
 	${VC} piserial/serialprefs.c prefs/a314gui.c -lamiga -o ${BIN}/Prefs/A314/Serial
 	cp piserial/Serial.info ${BIN}/Prefs/A314/Serial.info
+
 # The datatypes, and their descriptors (made by datatypes/make_descriptors.py)
 DT_COMMON=a314device/a314.h a314device/proto_a314.h datatypes/romtag.asm datatypes/a314dt.c datatypes/a314dt.h
 
@@ -125,10 +133,12 @@ all: ${BIN}/Prefs/A314/Pictures
 ${BIN}/Prefs/A314/Pictures: datatypes/picturesprefs.c datatypes/picturesize.h prefs/a314gui.c prefs/a314gui.h datatypes/Pictures.info ${BIN}/Prefs/A314.info
 	${VC} datatypes/picturesprefs.c prefs/a314gui.c -lamiga -o ${BIN}/Prefs/A314/Pictures
 	cp datatypes/Pictures.info ${BIN}/Prefs/A314/Pictures.info
+
 all: ${BIN}/Prefs/A314/Disks
 ${BIN}/Prefs/A314/Disks: a314device/a314.h prefs/disksprefs.c prefs/a314gui.c prefs/a314gui.h prefs/Disks.info ${BIN}/Prefs/A314.info
 	${VC} prefs/disksprefs.c prefs/a314gui.c -lamiga -o ${BIN}/Prefs/A314/Disks
 	cp prefs/Disks.info ${BIN}/Prefs/A314/Disks.info
+
 all: ${BIN}/Prefs/A314/WiFi
 ${BIN}/Prefs/A314/WiFi: a314device/a314.h piwifi/piwifi.c prefs/a314gui.c prefs/a314gui.h piwifi/WiFi.info ${BIN}/Prefs/A314.info
 	${VC} piwifi/piwifi.c prefs/a314gui.c -lamiga -o ${BIN}/Prefs/A314/WiFi
