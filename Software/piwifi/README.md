@@ -35,7 +35,7 @@ including SSH. So that a mistake can't leave the Pi unreachable:
   checkpoint. If the new network doesn't work, the checkpoint is rolled
   back: the previous network is used again, and any connection profile
   created for the new network is deleted. NetworkManager also rolls it back
-  by itself after two minutes if the service stops half way.
+  by itself after three minutes if the service stops half way.
 - The new network only counts as working when the Pi can ping its router
   and one of 1.1.1.1, 8.8.8.8 and 9.9.9.9 through the WiFi interface.
 - A new network's profile is created with autoconnect turned off, and
