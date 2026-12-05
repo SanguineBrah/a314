@@ -322,16 +322,27 @@ static BOOL gt_make_gadgets(struct Gui *gui)
 	return TRUE;
 }
 
-/* The boxes of the AREA items */
+static void put_text(struct Gui *gui, int pen, int x, int y, const char *s, int max);
+
+/* The boxes of the AREA items, and their labels (to the left, as gadtools
+   places the other items' labels) */
 static void gt_draw_areas(struct Gui *gui)
 {
 	int i;
 	for (i = 0; i < gui->n; i++)
 	{
 		struct Item *t = &gui->items[i];
-		if (t->it.kind == GUI_AREA)
-			DrawBevelBox(gui->win->RPort, t->px, t->py, t->pw, t->ph,
-				GTBB_Recessed, TRUE, GT_VisualInfo, (ULONG)gui->vi, TAG_DONE);
+		if (t->it.kind != GUI_AREA)
+			continue;
+		DrawBevelBox(gui->win->RPort, t->px, t->py, t->pw, t->ph,
+			GTBB_Recessed, TRUE, GT_VisualInfo, (ULONG)gui->vi, TAG_DONE);
+		if (t->label[0])
+		{
+			/* Measured in the window's RastPort, where it is drawn */
+			int w = TextLength(gui->win->RPort, (STRPTR)t->label, strlen(t->label));
+			put_text(gui, gui->text_pen, t->px - 8 - w,
+				t->py + (t->ph - gui->font->tf_YSize) / 2, t->label, w);
+		}
 	}
 }
 
