@@ -17,8 +17,8 @@
  * seconds, Up and Down a minute, N and P play the next episode of a
  * series or the one before, Esc stops.
  *
- * Needs the trapdoor version of A314 with its memory as chip memory, as
- * RemoteWB does.
+ * Needs the trapdoor version of A314 with its memory as chip memory: the
+ * Pi writes the frames there.
  *
  *   PiTV [PLAY <item>]
  *       PLAY plays an item (a Jellyfin item id) at once, without the
