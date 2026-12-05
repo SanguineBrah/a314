@@ -77,6 +77,24 @@ device's USB vendor and product id, from `lsusb`):
 ATTRS{idVendor}=="239a", ATTRS{idProduct}=="8029", ENV{ID_MM_DEVICE_IGNORE}="1"
 ```
 
+## The USB bridge
+
+The USB bridge (the `usbhw` service, in `usbhardware`) gives USB devices
+plugged into the Pi to the Amiga's own USB stack, and an adapter it takes is
+no longer a serial port on the Pi. To keep the adapters for PiSerial, add
+deny filters to `/etc/opt/a314/usbbridge.conf`, before the filter that lets
+every device through. These cover the usual adapter chips (FTDI, CH340,
+Prolific and CP210x):
+
+```
+{"comment": "FTDI serial adapters", "vid": "0403", "pid": "*", "deny": true},
+{"comment": "CH340 serial adapters", "vid": "1a86", "pid": "*", "deny": true},
+{"comment": "Prolific serial adapters", "vid": "067b", "pid": "*", "deny": true},
+{"comment": "CP210x serial adapters", "vid": "10c4", "pid": "*", "deny": true},
+```
+
+Then run `install-pi.sh` again, as it makes the udev rules from the filters.
+
 ## How it works
 
 Each open unit is a connection to the `piserial` service on the Pi

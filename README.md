@@ -71,6 +71,8 @@ You may also launch Interactive applications using the pi command, such as `pi m
 
 - [*a314usb.device*](Software/usbhardware) lets the Amiga's USB stack (Poseidon or Neptune) use USB devices plugged into the RPi, such as keyboards, mice and memory sticks. Devices that the RPi's own services use can be kept for the RPi.
 
+- [*PiSerial*](Software/piserial) lets the Amiga use serial ports on the RPi, such as USB serial adapters, as units of *a314serial.device*, which works like serial.device. The ports are chosen with Serial in Prefs/A314.
+
 ## What could it potentially be used for in the future?
 
 Here are some services that we have considered but not gotten around to implement:
