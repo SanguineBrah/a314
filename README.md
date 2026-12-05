@@ -69,6 +69,8 @@ in the Amiga.
 
 - [*a314sh*](Software/a314sh) lets you run AmigaDOS commands from the Raspberry Pi. Its Amiga-side daemon keeps a persistent shell context and returns command output and status to the Pi.
 
+- [*PiSerial*](Software/piserial) lets the Amiga use serial ports on the RPi, such as USB serial adapters, as units of *a314serial.device*, which works like serial.device. The ports are chosen with Serial in Prefs/A314.
+
 ## What could it potentially be used for in the future?
 
 Here are some services that we have considered but not gotten around to implement:
