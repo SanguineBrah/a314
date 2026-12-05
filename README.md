@@ -65,7 +65,7 @@ You may also launch Interactive applications using the pi command, such as `pi m
 connected to the RPI with USB, and forwards those input events to input.device
 in the Amiga.
 
-- [*PiStats*](Software/pistats) displays live Raspberry Pi statistics on the Amiga, including per-core CPU usage, memory, kernel version, and root filesystem usage. It supports console output and graphical interfaces.
+- [*PiStats*](Software/pistats) displays live Raspberry Pi statistics on the Amiga, including per-core CPU usage, memory, kernel version, and root filesystem usage. It shows them in a window on the Workbench (1.3 and later), or once in the shell.
 
 - [*a314sh*](Software/a314sh) lets you run AmigaDOS commands from the Raspberry Pi. Its Amiga-side daemon keeps a persistent shell context and returns command output and status to the Pi.
 
