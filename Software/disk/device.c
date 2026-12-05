@@ -184,6 +184,7 @@ struct DiskDevice
     BOOL pending_write;
     BOOL pending_reset;
     BOOL connection_resetted;
+    BOOL reconnect_after_reset;
 
     struct RequestMsg req_msg;
     struct RequestMsg poll_msg;
@@ -290,7 +291,7 @@ static void send_poll_if_wanted(struct DiskDevice *dev)
 
 static void start_timer(struct DiskDevice *dev)
 {
-    if (!dev->timer_open || dev->pending_timer || dev->connection_resetted)
+    if (!dev->timer_open || dev->pending_timer)
         return;
 
     dev->timer_req.tr_node.io_Command = TR_ADDREQUEST;
@@ -406,8 +407,53 @@ static void handle_response_msg(struct DiskDevice *dev)
     }
 }
 
+static ULONG get_socket_id();
+
+// The connection to the Pi is lost (a314d restarted, or the Pi isn't up
+// yet): the drives are empty until the service is back, and requests fail
+// as they would with a disk taken out. Every POLL_SECS the device tries to
+// connect again; the service then puts its start-up disks back in.
+static void connection_lost(struct DiskDevice *dev)
+{
+    dev->pending_poll = FALSE;
+    dev->poll_wanted = FALSE;
+
+    if (dev->pending_operation)
+    {
+        dev->pending_operation->io_Error = TDERR_DiskChanged;
+        ReplyMsg((struct Message *)&dev->pending_operation->io_Message);
+        dev->pending_operation = NULL;
+    }
+
+    struct IOStdReq *ior;
+    while ((ior = (struct IOStdReq *)RemHead(&dev->request_queue)))
+    {
+        ior->io_Error = TDERR_DiskChanged;
+        ReplyMsg(&ior->io_Message);
+    }
+
+    for (int i = 0; i < UNIT_COUNT; i++)
+        if (dev->drive_states[i].present)
+            handle_eject_msg(&dev->drive_states[i]);
+}
+
+static void try_reconnect(struct DiskDevice *dev)
+{
+    if (!dev->connection_resetted || dev->pending_connect || dev->pending_read ||
+            dev->pending_write || dev->pending_reset)
+        return;
+
+    // Close what is left of the old stream first; the reset's reply
+    // starts the connect
+    dev->reconnect_after_reset = TRUE;
+    send_a314_cmd(dev, &dev->reset_ior, A314_RESET, NULL, 0);
+    dev->pending_reset = TRUE;
+}
+
 static void handle_a314_reply(struct DiskDevice *dev, struct A314_IORequest *ior)
 {
+    BOOL was_connected = !dev->connection_resetted && !dev->pending_connect;
+
     switch (ior->a314_Request.io_Command)
     {
     case A314_CONNECT:
@@ -438,12 +484,19 @@ static void handle_a314_reply(struct DiskDevice *dev, struct A314_IORequest *ior
 
     case A314_RESET:
         dev->pending_reset = FALSE;
+        if (dev->reconnect_after_reset)
+        {
+            dev->reconnect_after_reset = FALSE;
+            dev->connection_resetted = FALSE;
+            dev->a314_socket = get_socket_id();
+            send_a314_cmd(dev, &dev->read_ior, A314_CONNECT, (char *)service_name, strlen(service_name));
+            dev->pending_connect = TRUE;
+        }
         break;
     }
 
-    // TODO: If connection resets (Pi shuts down or crashes)
-    // then should eject disks from all drives automatically,
-    // and reply to any pending requests.
+    if (was_connected && dev->connection_resetted)
+        connection_lost(dev);
 
     if (!dev->connection_resetted && !dev->pending_connect && !dev->pending_read)
     {
@@ -463,6 +516,7 @@ static void task_main()
 
     send_a314_cmd(dev, &dev->read_ior, A314_CONNECT, (char *)service_name, strlen(service_name));
     dev->pending_connect = TRUE;
+    start_timer(dev);
 
     while (TRUE)
     {
@@ -473,7 +527,10 @@ static void task_main()
             if (GetMsg(&dev->timer_mp))
             {
                 dev->pending_timer = FALSE;
-                dev->poll_wanted = TRUE;
+                if (dev->connection_resetted)
+                    try_reconnect(dev);
+                else
+                    dev->poll_wanted = TRUE;
                 start_timer(dev);
             }
         }
