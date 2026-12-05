@@ -69,6 +69,8 @@ You may also launch Interactive applications using the pi command, such as `pi m
 
 - [*a314sh*](Software/a314sh) lets you run AmigaDOS commands from the Raspberry Pi. Its Amiga-side daemon keeps a persistent shell context and returns command output and status to the Pi.
 
+- [*a314usb.device*](Software/usbhardware) lets the Amiga's USB stack (Poseidon or Neptune) use USB devices plugged into the RPi, such as keyboards, mice and memory sticks. Devices that the RPi's own services use can be kept for the RPi.
+
 ## What could it potentially be used for in the future?
 
 Here are some services that we have considered but not gotten around to implement:
