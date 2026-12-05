@@ -13,6 +13,10 @@ On the Raspberry Pi:
 
 - An RTL-SDR dongle and the `rtl-sdr` tools: `sudo apt install rtl-sdr`
 - The piradio and piaudio services, which `install-pi.sh` installs.
+- If the USB bridge (the `usbhw` service) is installed, a deny filter for
+  the dongle in `/etc/opt/a314/usbbridge.conf`, before the filter that lets
+  every device through, or the Amiga's USB stack takes the dongle: for
+  example `{"comment": "RTL-SDR", "vid": "0bda", "pid": "2838", "deny": true}`.
 
 On the Amiga:
 
