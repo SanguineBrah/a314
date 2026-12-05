@@ -31,6 +31,7 @@ install_common() {
 	install a314sh/a314shd.py /opt/a314
 	install mhi/mhi.py /opt/a314
 	install piserial/piserial.py /opt/a314
+	install datatypes/datatypes.py /opt/a314
 	install a314sh/a314sh.py /usr/local/bin/a314sh
 	install usbhardware/usbbridge.py /opt/a314
 	install usbhardware/usb_protocol.py /opt/a314
