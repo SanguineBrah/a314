@@ -35,8 +35,9 @@ specified to be inserted into different drives.
 
 ## Manually insert and eject images
 
-It is possible to manually insert and eject images. The commands for doing so
-are a bit cryptic, and perhaps someone can write scripts that make this simpler.
+Disks in Prefs/A314 inserts and ejects images from the Workbench (see the
+[A314 settings](../prefs/README.md)). The same can be done from a shell on the
+Pi with the commands below.
 
 The command to insert the disk image `/home/pi/disk.adf` into drive unit 0 and
 make it readable and writable is:

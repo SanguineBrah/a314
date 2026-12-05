@@ -23,8 +23,8 @@ tools for the services that came with the A314 software.
   are now without saving, and Cancel puts the drives back as they were.
 
 The images are chosen from the files in the home directory of the Pi user
-that runs the A314 software (for example in `a314shared/adfs` and
-`a314shared/hdfs`). The drives can only be used once PD0: is mounted (see
+that runs the A314 software (for example in `a314shared/adfs`, and hard
+disk images for a314scsi in `a314hdfs`). The drives can only be used once PD0: is mounted (see
 the [disk README](../disk/README.md)).
 
 Before a settings file is changed, the old one is copied to
