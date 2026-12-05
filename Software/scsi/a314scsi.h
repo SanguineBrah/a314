@@ -101,7 +101,7 @@ struct A314ScsiBase
     struct A314_IORequest   a314ior;        // CONNECT and WRITE
     struct A314_IORequest   readior;        // the READ, outstanding while connected
     struct A314_IORequest   rstior;         // resets the socket while others are out
-    struct A314ScsiRes      rbuf;           // what readior reads: a response or an event
+    struct A314ScsiRes      rbuf;           // what readior reads: a response
     UBYTE                   readpending;
     struct timerequest      tmotr;          // a314 request timeouts
     struct Library*         a314base;
@@ -110,12 +110,13 @@ struct A314ScsiBase
     UBYTE                   connected;
     UBYTE                   stuck;          // a314.device stopped replying
 
-    // Reconnect timer, running while the link is down
+    // The io task's timer: asks the host about medium changes while
+    // connected, and tries to connect again while the link is down
     struct timerequest      rescantr;
     UBYTE                   rescanpending;
 
-    // Units to ask about their medium: from host events (changedunits) and
-    // from UNIT ATTENTION seen on a command (uaunits)
+    // Units to ask about their medium: from the host's POLL answers
+    // (changedunits) and from UNIT ATTENTION seen on a command (uaunits)
     UBYTE                   changedunits;
     UBYTE                   uaunits;
 
@@ -158,6 +159,7 @@ LONG scsi_sync_cache(struct A314ScsiBase* base, struct Drive* d);
 BOOL a314_open_device(struct A314ScsiBase* base);
 BOOL a314_connect(struct A314ScsiBase* base);
 void a314_poll(struct A314ScsiBase* base);
+void a314_poll_changes(struct A314ScsiBase* base);
 LONG a314_scsi(struct A314ScsiBase* base, struct Drive* d, struct SCSICmd* cmd);
 
 // cli.c

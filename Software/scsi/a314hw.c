@@ -237,15 +237,6 @@ static void drop_link(struct A314ScsiBase* base, LONG err, LONG resetcode)
 // Take what readior read. TRUE: it is a response, in rbuf.
 static BOOL take_packet(struct A314ScsiBase* base)
 {
-    if (base->rbuf.kind == A314SCSI_EVT_CHANGED)
-    {
-        struct A314ScsiEvent* e = (struct A314ScsiEvent*)&base->rbuf;
-        if (e->unit < A314SCSI_MAX_DRIVES)
-        {
-            base->changedunits |= 1 << e->unit;
-        }
-        return FALSE;
-    }
     return base->rbuf.kind == A314SCSI_CMD_RES;
 }
 
@@ -278,14 +269,14 @@ BOOL a314_connect(struct A314ScsiBase* base)
     base->connected = 1;
     arm_read(base);
 
-    // Events sent while disconnected are lost: ask every unit again.
+    // Any unit may have changed while disconnected: ask every unit again.
     base->changedunits = ALL_UNITS_MASK;
 
     kprintf("a314scsi: connected to 'scsi' (socket=%lx)\n", base->socket);
     return TRUE;
 }
 
-// Take an event, or notice a lost link, while no command is running.
+// Notice a lost link while no command is running.
 void a314_poll(struct A314ScsiBase* base)
 {
     if (!base->readpending || !CheckIO(&base->readior.a314_Request))
@@ -307,7 +298,7 @@ void a314_poll(struct A314ScsiBase* base)
     arm_read(base);
 }
 
-// One request/response round trip. Events that arrive meanwhile are taken.
+// One request/response round trip.
 static LONG a314_txn(struct A314ScsiBase* base, struct A314ScsiReq* req, struct A314ScsiRes* res)
 {
     LONG err = a314_cmd(base, A314_WRITE, req, sizeof(struct A314ScsiReq), REQ_TIMEOUT_SECS);
@@ -541,4 +532,25 @@ LONG a314_scsi(struct A314ScsiBase* base, struct Drive* d, struct SCSICmd* cmd)
         return a314_scsi_split(base, d, cmd);
     }
     return a314_scsi_once(base, d, cmd);
+}
+
+// Ask the host which units' media may have changed since the last time; they
+// are added to changedunits. The host never tells unasked (it stays quiet
+// while WHDLoad and the like have the Amiga), so the io task asks every
+// POLL_SECS.
+void a314_poll_changes(struct A314ScsiBase* base)
+{
+    struct A314ScsiReq req;
+    struct A314ScsiRes res;
+
+    if (!base->connected)
+    {
+        return;
+    }
+    memset(&req, 0, sizeof(req));
+    req.kind = A314SCSI_CMD_POLL;
+    if (a314_txn(base, &req, &res) == 0)
+    {
+        base->changedunits |= res.actual_length & ALL_UNITS_MASK;
+    }
 }

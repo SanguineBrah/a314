@@ -25,7 +25,9 @@ The images go in `~/a314hdfs`.
 
 Every unit is removable. `scsi.py` checks the images every two seconds: an
 hdf that is removed, copied in, replaced or overwritten is seen by the Amiga
-as a disk change. After editing `scsi.conf`, reload it with
+as a disk change. The Amiga asks about changes every two seconds: `scsi.py`
+never sends to the Amiga unasked, so it stays quiet while a program such as
+WHDLoad has taken over the machine. After editing `scsi.conf`, reload it with
 
     sudo pkill -HUP -f /opt/a314/scsi.py
 
