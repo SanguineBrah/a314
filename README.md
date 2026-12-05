@@ -61,6 +61,8 @@ You may also launch Interactive applications using the pi command, such as `pi m
 
 - [*a314disk.device*](Software/disk) mounts an ADF or HDF file on the RPi as a disk drive on the Amiga.
 
+- [*a314scsi.device*](Software/scsi) gives the Amiga up to four SCSI disks: hard disk images with a Rigid Disk Block, or CD images, on the RPi. The images can be swapped while the Amiga runs, and the Amiga can boot from them.
+
 - [*PiHid*](Software/hid) takes input events from mouse and keyboard that are
 connected to the RPI with USB, and forwards those input events to input.device
 in the Amiga.
