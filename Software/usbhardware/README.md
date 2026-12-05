@@ -6,13 +6,18 @@ hardware driver; it shows Poseidon a root hub whose ports hold the Pi's USB
 devices. On the Pi, the `usbhw` service (`usbbridge.py`) passes the transfers
 to the devices with libusb.
 
-The Amiga needs Poseidon (tested with 4.5). HID devices (keyboards, mice,
-Logitech Unifying receivers) and USB mass storage are tested.
+The Amiga needs Poseidon, or Neptune, its open source successor (tested with
+Poseidon 4.5 and Neptune 6.2). HID devices (keyboards, mice, Logitech
+Unifying receivers) and USB mass storage are tested.
 
 ## Installing
 
-On the Pi, `install-pi.sh` installs the service and registers it in
-`/etc/opt/a314/a314d.conf`. It also:
+On the Pi, `install-pi.sh` installs the service. A new install registers it in
+`/etc/opt/a314/a314d.conf`; an existing `a314d.conf` is kept, so add the line
+
+    usbhw		/opt/a314/venv/bin/python3	/opt/a314/usbbridge.py
+
+to it and restart a314d. `install-pi.sh` also:
 
 - writes `/etc/udev/rules.d/99-a314usb.rules`, so that the a314 user can open
   the devices that `usbbridge.conf` lets through. Run `install-pi.sh` again
@@ -38,6 +43,10 @@ any. The first filter that matches decides; one with `"deny": true` keeps the
 device for the Pi (for example an RTL-SDR dongle used by a service there),
 even if a later filter lets everything else through. Hubs are never passed
 through.
+
+The `usbbridge.conf` that is installed lets every device through. A device
+that a service on the Pi uses itself, such as a radio dongle or a USB serial
+adapter, needs a deny filter before the others.
 
     {
         "port_count": 4,
