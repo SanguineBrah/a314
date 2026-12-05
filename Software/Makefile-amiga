@@ -62,9 +62,9 @@ ${BIN}/C/VideoPlayer: a314device/a314.h a314device/proto_a314.h videoplayer/vide
 	${VC} videoplayer/videoplayer.c videoplayer/vblank_server.asm -lamiga -o ${BIN}/C/VideoPlayer
 
 all: ${BIN}/Utilities/PiTV
-${BIN}/Utilities/PiTV: a314device/a314.h a314device/proto_a314.h pitv/pitv.c videoplayer/vblank_server.asm prefs/a314gui.c prefs/a314gui.h pitv/PiTV.info
+${BIN}/Utilities/PiTV: a314device/a314.h a314device/proto_a314.h pitv/pitv.c pitv/vblank_server.asm prefs/a314gui.c prefs/a314gui.h pitv/PiTV.info
 	mkdir -p ${BIN}/Utilities
-	${VC} pitv/pitv.c prefs/a314gui.c videoplayer/vblank_server.asm -lamiga -o ${BIN}/Utilities/PiTV
+	${VC} pitv/pitv.c prefs/a314gui.c pitv/vblank_server.asm -lamiga -o ${BIN}/Utilities/PiTV
 	cp pitv/PiTV.info ${BIN}/Utilities/PiTV.info
 
 ${BIN}/C/DiagA314td: diag/diag.c

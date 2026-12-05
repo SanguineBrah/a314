@@ -18,7 +18,7 @@
  * series or the one before, Esc stops.
  *
  * Needs the trapdoor version of A314 with its memory as chip memory, as
- * VideoPlayer does.
+ * RemoteWB does.
  *
  *   PiTV [PLAY <item>]
  *       PLAY plays an item (a Jellyfin item id) at once, without the
