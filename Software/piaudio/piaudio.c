@@ -135,6 +135,12 @@ ULONG socket;
 int back_index = 0;
 char awbuf[8];
 
+/* The link to the Pi was lost (e.g. a314d restarted): PiAudio plays
+   silence and connects again every RECONNECT_BLOCKS blocks */
+#define RECONNECT_BLOCKS	40	/* 2 seconds */
+BOOL link_lost = FALSE;
+int reconnect_wait = 0;
+
 void start_a314_cmd(struct MsgPort *reply_port, struct A314_IORequest *ior, UWORD cmd, char *buffer, int length)
 {
 	ior->a314_Request.io_Message.mn_ReplyPort = reply_port;
@@ -491,6 +497,53 @@ void handle_block(int index)
 		release_hw();
 }
 
+/* Tells the Pi where the two buffers are; the first thing on a stream */
+BOOL send_buffer_pointers()
+{
+	ULONG *buf_ptrs = (ULONG *)awbuf;
+	if (has_a314_chip_memory)
+	{
+		buf_ptrs[0] = TranslateAddressA314(audio_buffers[0]);
+		buf_ptrs[1] = TranslateAddressA314(audio_buffers[2]);
+	}
+	else
+	{
+		buf_ptrs[0] = a314_buffers[0];
+		buf_ptrs[1] = a314_buffers[1];
+	}
+	return a314_write(awbuf, 8) == A314_WRITE_OK;
+}
+
+/* After the link is lost: what is left in the buffers is played as
+   silence, not repeated */
+void silence_buffers()
+{
+	int i;
+	memset(audio_buffers[0], 0, SAMPLES * 2);
+	memset(audio_buffers[2], 0, SAMPLES * 2);
+	if (!has_a314_chip_memory)
+		for (i = 0; i < 2; i++)
+			WriteMemA314(a314_buffers[i], audio_buffers[0], SAMPLES * 2);
+}
+
+void try_reconnect()
+{
+	reconnect_wait = RECONNECT_BLOCKS;
+	if (stream_open)
+		a314_reset();
+	stream_open = FALSE;
+	if (a314_connect(SERVICE_NAME) != A314_CONNECT_OK)
+		return;
+	stream_open = TRUE;
+	if (send_buffer_pointers())
+		link_lost = FALSE;
+	else
+	{
+		a314_reset();
+		stream_open = FALSE;
+	}
+}
+
 int main(int argc, char **argv)
 {
 	LONG old_priority = SetTaskPri(FindTask(NULL), 50);
@@ -635,19 +688,7 @@ int main(int argc, char **argv)
 
 	stream_open = TRUE;
 
-	ULONG *buf_ptrs = (ULONG *)awbuf;
-	if (has_a314_chip_memory)
-	{
-		buf_ptrs[0] = TranslateAddressA314(audio_buffers[0]);
-		buf_ptrs[1] = TranslateAddressA314(audio_buffers[2]);
-	}
-	else
-	{
-		buf_ptrs[0] = a314_buffers[0];
-		buf_ptrs[1] = a314_buffers[1];
-	}
-
-	if (a314_write(awbuf, 8) != A314_WRITE_OK)
+	if (!send_buffer_pointers())
 	{
 		report("Unable to write buffer pointers");
 		goto cleanup;
@@ -694,7 +735,10 @@ int main(int argc, char **argv)
 
 			handle_block(back_index);
 
-			if (!pending_a314_write)
+			if (link_lost && --reconnect_wait <= 0)
+				try_reconnect();
+
+			if (!pending_a314_write && !link_lost)
 			{
 				awbuf[0] = back_index == 0 ? 0 : 1;
 				start_a314_write(awbuf, 1);
@@ -716,10 +760,15 @@ int main(int argc, char **argv)
 			{
 				if (msg == (struct Message *)write_a314_req)
 				{
-					if (write_a314_req->a314_Request.io_Error == A314_WRITE_OK)
-						pending_a314_write = FALSE;
-					else
-						goto cleanup;
+					pending_a314_write = FALSE;
+					if (write_a314_req->a314_Request.io_Error != A314_WRITE_OK && !link_lost)
+					{
+						/* The link to the Pi was lost: play silence,
+						   and connect again */
+						link_lost = TRUE;
+						reconnect_wait = 0;
+						silence_buffers();
+					}
 				}
 				else if (msg == (struct Message *)timer_req)
 				{
