@@ -59,8 +59,6 @@ You may also launch Interactive applications using the pi command, such as `pi m
 
 - [*PiWiFi*](Software/piwifi) (WiFi in Prefs/A314) lets you choose the WiFi network the RPi connects to from the Workbench. A change that leaves the RPi without network access is undone automatically.
 
-- [*RemoteWB*](Software/remotewb) works by moving the Workbench bitplanes over to the chip memory on the A314. This requires that the A500 has at least a 8372 Agnus. During drawing of each frame on the Amiga, the RPi reads those bitplanes, encodes them into a [GIF image](Software/bpls2gif), and transmits that image to a web browser through a web socket. The web browser in turn, returns key presses and mouse movements back to the Amiga through the same web socket. In effect, this becomes a web browser based remote control application, comparable to VNC but with near zero performance impact on the Amiga CPU!
-
 - [*a314eth.device*](Software/ethernet) is a SANA-II driver that forwards Ethernet packets to the network interface of the RPi. Together with an Amiga TCP/IP stack this provides network access to the Amiga.
 
 - [*a314disk.device*](Software/disk) mounts an ADF or HDF file on the RPi as a disk drive on the Amiga. The images can be chosen with Disks in Prefs/A314 ([A314 settings](Software/prefs)).
