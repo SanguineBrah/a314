@@ -20,11 +20,9 @@ install_common() {
 	install picmd/picmd.py /opt/a314
 	install a314fs/a314fs.py /opt/a314
 	install piaudio/piaudio.py /opt/a314
-	install remotewb/remotewb.py /opt/a314
 	install disk/disk.py /opt/a314
 	install scsi/scsi.py /opt/a314
 	install ethernet/ethernet.py /opt/a314
-	install remote-mouse/remote-mouse.py /opt/a314
 	install pistats/pistats.py /opt/a314
 	install a314sh/a314shd.py /opt/a314
 	install a314sh/a314sh.py /usr/local/bin/a314sh
@@ -56,7 +54,7 @@ install_common() {
 
 	# Install Python packages in virtual environment
 	python3 -m virtualenv /opt/a314/venv
-	/opt/a314/venv/bin/pip install pyusb pyudev "websockets>=14" python-pytun bpls2gif/
+	/opt/a314/venv/bin/pip install pyusb python-pytun
 
 	# Add tap0 interface
 	modinstall ethernet/pi-config/tap0 /etc/network/interfaces.d
