@@ -63,6 +63,8 @@ You may also launch Interactive applications using the pi command, such as `pi m
 
 - [*a314disk.device*](Software/disk) mounts an ADF or HDF file on the RPi as a disk drive on the Amiga. The images can be chosen with Disks in Prefs/A314 ([A314 settings](Software/prefs)).
 
+- [*a314scsi.device*](Software/scsi) gives the Amiga up to four SCSI disks: hard disk images with a Rigid Disk Block, or CD images, on the RPi. The images can be swapped while the Amiga runs, and the Amiga can boot from them.
+
 - [*PiStats*](Software/pistats) displays live Raspberry Pi statistics on the Amiga, including per-core CPU usage, memory, kernel version, and root filesystem usage. It supports console output and graphical interfaces.
 
 - [*a314sh*](Software/a314sh) lets you run AmigaDOS commands from the Raspberry Pi. Its Amiga-side daemon keeps a persistent shell context and returns command output and status to the Pi.

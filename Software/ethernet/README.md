@@ -8,14 +8,14 @@ If the `install-pi.sh` script was run to setup the Raspberry Pi then the followi
 steps have already been carried out, and no more configuration should be needed
 unless your network require some special configuration.
 
-- Install pytun: `sudo pip3 install python-pytun`.
+- Install pytun in the A314 Python environment: `sudo /opt/a314/venv/bin/pip install python-pytun`.
 - Copy `ethernet.py` to `/opt/a314/ethernet.py`.
 - Update `/etc/opt/a314/a314d.conf` with a line that starts `ethernet.py` on demand.
   - In order for `a314d` to pick up the changes in `a314d.conf` you'll have to restart `a314d`, either by `sudo systemctl restart a314d` or by rebooting the Pi.
-- Copy `pi-config/tap0` to `/etc/network/interfaces.d/tap0`. This file creates a tap device with ip address 192.168.2.1 when the Raspberry Pi is booted up.
-- Enable ip forwarding by uncommenting the line in `/etc/sysctl.conf` that says `net.ipv4.ip_forward=1`.
-- Add the lines in `pi-config/rc.local` to the bottom of `/etc/rc.local` just before `exit 0`. This create iptables rules that forwards packets from the `tap0` interface to the `wlan0` interface.
-  - Please note that if the Pi is connected using wired ethernet then `wlan0` should be changed to `eth0`.
+- Copy `pi-config/tap0` to `/etc/network/interfaces.d/tap0`, replacing `##USER##` and `##GROUP##` with the user (and their group) that a314d runs as. This file creates a tap device with ip address 192.168.2.1 when the Raspberry Pi is booted up.
+- Enable ip forwarding with a file `/etc/sysctl.d/a314eth.conf` that contains the line `net.ipv4.ip_forward=1`.
+- Copy `pi-config/a314net.service` to `/lib/systemd/system` and enable it with `sudo systemctl enable --now a314net`. This service creates iptables rules that forward packets from the `tap0` interface to the `wlan0` interface.
+  - Please note that if the Pi is connected using wired ethernet then `wlan0` should be changed to `eth0` in that file.
 
 ## Configuring the Amiga
 
@@ -71,4 +71,4 @@ iptables -A PREROUTING -t nat -i wlan0 -p tcp --dport 21 -j DNAT --to 192.168.2.
 iptables -A FORWARD -p tcp -d 192.168.2.2 --dport 21 -j ACCEPT
 ```
 
-By adding these lines to `/etc/rc.local` directly following the other /iptables/ lines, the Pi firewall will start accepting connections to port 21 (FTP) and forwarding them to port 21 on the Amiga allowing an FTP client to connect to an FTP server running on the Amiga.
+By adding these rules to `a314net.service`, as `ExecStart=` lines after the others (and the same rules with `-D` instead of `-A` as `ExecStop=` lines), the Pi firewall will start accepting connections to port 21 (FTP) and forwarding them to port 21 on the Amiga allowing an FTP client to connect to an FTP server running on the Amiga.
