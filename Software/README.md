@@ -81,7 +81,5 @@ To do so, follow these steps:
 - Clone the a314 repo: `git clone https://github.com/niklasekstrom/a314.git ~/amiga/a314`
 - Change into the Software directory: `cd ~/amiga/a314/Software`
 - Build binaries by running: `make -f Makefile-amiga`
-  - PiStats is only built when the `MUISDK` environment variable points to the
-    MUI developer headers; see [pistats](pistats/README.md).
 
 The binaries are now available in the sub directories of the `bin_amiga` directory.

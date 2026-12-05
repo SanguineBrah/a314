@@ -1,7 +1,6 @@
 .PHONY: bin_dir all
 
 VC=vc +kick13 -I${NDK32}/Include_H
-VC68K=vc +aos68k -I${NDK32}/Include_H -I${MUISDK}
 BIN=bin_amiga
 
 all: bin_dir ${BIN}/Devs/a314-td.device ${BIN}/Devs/a314-fe.device ${BIN}/Devs/a314-cp.device ${BIN}/L/a314fs ${BIN}/Devs/MountList ${BIN}/C/Pi ${BIN}/C/PiSetClock ${BIN}/C/PiAudio ${BIN}/Devs/a314eth.device ${BIN}/Devs/a314disk.device ${BIN}/Devs/a314scsi.device ${BIN}/C/DiagA314td ${BIN}/Devs/a314usb.device ${BIN}/C/A314shd
@@ -78,12 +77,11 @@ ${BIN}/C/DiagA314td: diag/diag.c
 ${BIN}/Devs/a314usb.device: a314device/a314.h a314device/proto_a314.h usbhardware/romtag.asm usbhardware/device.c usbhardware/device.h usbhardware/usbhw.c usbhardware/usbhw.h usbhardware/debug.c usbhardware/debug.h usbhardware/usb_protocol.h
 	${VC} usbhardware/romtag.asm usbhardware/device.c usbhardware/usbhw.c usbhardware/debug.c -O3 -nostdlib -o ${BIN}/Devs/a314usb.device -lamiga
 
-${BIN}/C/PiStats: a314device/a314.h pistats/pistats.c
-	${VC68K} pistats/pistats.c -lamiga -o ${BIN}/C/PiStats
-
-ifdef MUISDK
-all: ${BIN}/C/PiStats
-endif
+all: ${BIN}/Utilities/PiStats
+${BIN}/Utilities/PiStats: a314device/a314.h pistats/pistats.c prefs/a314gui.c prefs/a314gui.h pistats/PiStats.info
+	mkdir -p ${BIN}/Utilities
+	${VC} pistats/pistats.c prefs/a314gui.c -lamiga -o ${BIN}/Utilities/PiStats
+	cp pistats/PiStats.info ${BIN}/Utilities/PiStats.info
 
 ${BIN}/C/A314shd: a314device/a314.h a314sh/a314shd.c
 	${VC} a314sh/a314shd.c -lamiga -o ${BIN}/C/A314shd

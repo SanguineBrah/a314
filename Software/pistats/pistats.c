@@ -1,61 +1,42 @@
 /*
  * Copyright (c) 2026 Jeremy Bauer
  *
- * PiStats - display Raspberry Pi system statistics on the Amiga.
+ * PiStats - shows the Raspberry Pi's statistics on the Amiga: the use of
+ * each CPU core, of the memory and of the root file system's disk, and the
+ * kernel version.
  *
- * Connects to the "pistats" service on the Pi (pistats.py) and
- * displays per-core CPU usage, memory usage, kernel version and root
- * filesystem disk usage, refreshed at a configurable interval.
+ * Asks the "pistats" service on the Pi (pistats.py) for the statistics
+ * every refresh interval: it sends one byte and gets one frame back, so
+ * the Pi never sends anything unasked.
  *
- * UI: MUI 3.8+ when muimaster.library is present, otherwise a GadTools
- * fallback. Requires AmigaOS 2.04+.
+ * The window is made by a314gui (gadtools.library on 2.04 and later), like
+ * the other A314 tools. Only needs Kickstart/Workbench 1.3.
  *
- * Usage (Shell):  PiStats [REFRESH=<ms>] [MUI] [GT] [TXT]
- *                 REFRESH in 500..30000, default 2000
- *                 MUI/GT force the corresponding UI; TXT prints one
- *                 statistics snapshot on the console and exits.
- * From Workbench: REFRESH, MUI, GT and TXT tooltypes on the icon.
+ * Usage (Shell):  PiStats [REFRESH=<ms>] [TXT]
+ *                 REFRESH in 500..30000, default 2000; TXT prints the
+ *                 statistics once in the shell instead of opening a window.
+ *                 (MUI and GT, of the earlier PiStats, are accepted and
+ *                 ignored.)
+ * From Workbench: the REFRESH ToolType.
  */
 
 #include <exec/types.h>
-#include <exec/io.h>
-#include <exec/ports.h>
-#include <exec/tasks.h>
 #include <exec/memory.h>
-#include <exec/execbase.h>
-
+#include <exec/ports.h>
 #include <devices/timer.h>
-
+#include <graphics/rastport.h>
 #include <intuition/intuition.h>
 #include <intuition/screens.h>
-#include <intuition/intuitionbase.h>
-
-#include <libraries/dos.h>
-#include <libraries/dosextens.h>
-#include <libraries/gadtools.h>
-#include <libraries/mui.h>
-
-#include <dos/dos.h>
-#include <dos/rdargs.h>
-
-#include <graphics/gfxbase.h>
-#include <graphics/text.h>
-#include <graphics/rastport.h>
-
+#include <workbench/startup.h>
 #include <workbench/workbench.h>
-#include <workbench/icon.h>
-
-#include <utility/tagitem.h>
-#include <utility/hooks.h>
+#include <libraries/dos.h>
 
 #include <proto/alib.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
-#include <proto/intuition.h>
 #include <proto/graphics.h>
-#include <proto/gadtools.h>
 #include <proto/icon.h>
-#include <proto/muimaster.h>
+#include <proto/intuition.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,1248 +44,770 @@
 #include <time.h>
 
 #include "../a314device/a314.h"
+#include "../prefs/a314gui.h"
+
+const char verstag[] = "$VER: PiStats 2.0 (05.12.2026)";
 
 #define SERVICE_NAME	"pistats"
-#define REQ_STATS	0x01
+#define REQ_STATS	1
+#define PROTO_VER	1
 
 #define MAX_CORES	8
-#define READ_CHUNK_SIZE	255
+#define DEF_CORES	4	/* the window's cores until the Pi has said */
 
-/* Reply frame: u32 body_len + body (proto_ver, ncores, cpu[8],
- * reserved u16[2], mem_total, mem_avail, disk_total,
- * disk_free, kernel[64]) */
+/* The answer: u32 body length, then the body (proto_ver, ncores, cpu[8],
+   reserved u16[2], mem_total_kb, mem_avail_kb, disk_total_mb,
+   disk_free_mb, kernel[64]) */
 #define BODY_LEN	94
-#define FRAME_LEN	(4 + BODY_LEN)
+#define MAX_BODY	1024	/* a longer one is skipped */
 
 #define MIN_REFRESH_MS	500
 #define DEF_REFRESH_MS	2000
 #define MAX_REFRESH_MS	30000
+#define RETRY_MS	3000	/* between tries to connect */
+#define STALL_MS	5000	/* an answer that takes longer: the connection is lost */
+#define FIRST_WAIT_MS	3000	/* the window opens by then, statistics or not */
+#define TXT_WAIT_S	8	/* TXT gives up after this */
 
-/* On a failed connect, wait this many ticks before retrying. */
-#define CONNECT_RETRY_TICKS	4
+/* Items and menu items */
+#define ID_KERNEL	1
+#define ID_MEM		2
+#define ID_MEM_TEXT	3
+#define ID_DISK		4
+#define ID_DISK_TEXT	5
+#define ID_REFRESH	6
+#define ID_MSG		7
+#define ID_QUIT		8
+#define ID_CPU		10	/* 10..17: the cores' bars */
+#define ID_CPU_TEXT	20	/* 20..27: their percentages */
 
-/* Reset the socket when a request stays pending for this many ticks. */
-#define REQ_STALL_TICKS	5
+struct IntuitionBase *IntuitionBase = NULL;
+struct GfxBase *GfxBase = NULL;
+struct Library *IconBase = NULL;
 
-/* Seconds a single exchange may take in TXT mode. */
-#define TXT_TIMEOUT_S	8
-
-enum { IF_MUI, IF_GT, IF_TXT };
-static int ui_mode = IF_TXT;
-
-#define APPNAME		"PiStats"
-static const char verstag[] = "$VER: PiStats 1.1 (01.11.2026)";
-
-#ifndef MAKE_ID
-#define MAKE_ID(a,b,c,d)	((ULONG)(a) << 24 | (ULONG)(b) << 16 | \
-				(ULONG)(c) << 8 | (ULONG)(d))
-#endif
-
-/*
- * vbcc ships no link library for the variadic MUI constructors, so
- * provide the same small glue as the MUI SDK's DLib sources.
- */
-#pragma stdargs-on
-Object *MUI_NewObject(char *classname, Tag tag1, ...)
-{
-	return MUI_NewObjectA(classname, (struct TagItem *)&tag1);
-}
-
-Object *MUI_MakeObject(LONG type, ...)
-{
-	return MUI_MakeObjectA(type, (ULONG *)(((ULONG)&type) + 4));
-}
-#pragma stdargs-off
-
-struct IntuitionBase *IntuitionBase;
-struct GfxBase *GfxBase;
-struct Library *GadToolsBase;
-struct Library *MUIMasterBase;
-struct Library *IconBase;
-
-/* ------------------------------------------------ */
-/* Statistics frame                                  */
-/* ------------------------------------------------ */
+/* Set by the startup code when started from Workbench */
+extern struct WBStartup *_WBenchMsg;
 
 struct Stats
 {
-	UBYTE ncores;
+	int ncores;
 	UBYTE cpu[MAX_CORES];
-	ULONG mem_total_kb;
-	ULONG mem_avail_kb;
-	ULONG disk_total_mb;
-	ULONG disk_free_mb;
+	ULONG mem_total_kb, mem_avail_kb;
+	ULONG disk_total_mb, disk_free_mb;
 	char kernel[64];
 };
 
 static struct Stats stats;
 static BOOL have_stats = FALSE;
 
-/* UI callbacks, defined below. */
-void ui_status(const char *s);
-void gt_status(const char *s);
-static void ui_stats(void);
-static void mui_stats(void);
-static void gt_stats(void);
+/* ---------------------------------------------------------------------- */
+/* The connection to the Pi                                               */
 
-static ULONG rd32(UBYTE *p)
+static struct MsgPort *mp = NULL;
+static struct A314_IORequest *cmsg = NULL, *rmsg = NULL, *wmsg = NULL, *xmsg = NULL;
+static BOOL a314_open = FALSE, connected = FALSE;
+static BOOL pending_connect = FALSE, pending_read = FALSE, pending_write = FALSE;
+static BOOL awaiting = FALSE;	/* a request has had no answer yet */
+static ULONG socket;
+static int socket_seq = 0;
+static UBYTE arbuf[256];
+static UBYTE request = REQ_STATS;
+static UBYTE frame[4 + MAX_BODY];
+static ULONG frame_have = 0;
+static char conn_msg[64] = "";
+
+static struct MsgPort *tport = NULL;
+static struct timerequest *treq = NULL;
+static BOOL timer_open = FALSE, timer_pending = FALSE;
+
+static ULONG get32(const UBYTE *p)
 {
-	return ((ULONG)p[0] << 24) | ((ULONG)p[1] << 16) |
-		((ULONG)p[2] << 8) | (ULONG)p[3];
+	return ((ULONG)p[0] << 24) | ((ULONG)p[1] << 16) | ((ULONG)p[2] << 8) | p[3];
 }
 
-static void decode_stats(UBYTE *body)
+static void start_a314_cmd(struct A314_IORequest *ior, UWORD command, char *buffer, int length)
 {
-	stats.ncores = body[1] > MAX_CORES ? MAX_CORES : body[1];
-	memcpy(stats.cpu, body + 2, MAX_CORES);
-	stats.mem_total_kb = rd32(body + 14);
-	stats.mem_avail_kb = rd32(body + 18);
-	stats.disk_total_mb = rd32(body + 22);
-	stats.disk_free_mb = rd32(body + 26);
+	ior->a314_Request.io_Command = command;
+	ior->a314_Request.io_Error = 0;
+	ior->a314_Socket = socket;
+	ior->a314_Buffer = (STRPTR)buffer;
+	ior->a314_Length = length;
+	SendIO((struct IORequest *)ior);
+}
+
+static void start_read(void)
+{
+	start_a314_cmd(rmsg, A314_READ, (char *)arbuf, 255);
+	pending_read = TRUE;
+}
+
+/* The device answers when the Pi does, so this doesn't wait */
+static void start_connect(void)
+{
+	socket = ((ULONG)time(NULL) << 4) + (socket_seq++ & 15);
+	start_a314_cmd(cmsg, A314_CONNECT, SERVICE_NAME, strlen(SERVICE_NAME));
+	pending_connect = TRUE;
+}
+
+static void send_request(void)
+{
+	if (!connected || pending_write)
+		return;
+	start_a314_cmd(wmsg, A314_WRITE, (char *)&request, 1);
+	pending_write = TRUE;
+	awaiting = TRUE;
+}
+
+/* Closes the connection and waits for the device to return every request.
+   A reset makes the device return them at once. */
+static void disconnect(void)
+{
+	if (!connected && !pending_connect && !pending_read && !pending_write)
+		return;
+	xmsg->a314_Request.io_Command = A314_RESET;
+	xmsg->a314_Socket = socket;
+	DoIO((struct IORequest *)xmsg);
+	if (pending_connect)
+		WaitIO((struct IORequest *)cmsg);
+	if (pending_read)
+		WaitIO((struct IORequest *)rmsg);
+	if (pending_write)
+		WaitIO((struct IORequest *)wmsg);
+	pending_connect = pending_read = pending_write = FALSE;
+	connected = awaiting = FALSE;
+	frame_have = 0;
+}
+
+/* A frame is complete: its body follows the length */
+static void take_frame(const UBYTE *body, ULONG len)
+{
+	int i;
+
+	if (len < BODY_LEN || body[0] != PROTO_VER)
+		return;
+	stats.ncores = body[1] < 1 ? 1 : body[1] > MAX_CORES ? MAX_CORES : body[1];
+	for (i = 0; i < MAX_CORES; i++)
+		stats.cpu[i] = body[2 + i] > 100 ? 100 : body[2 + i];
+	stats.mem_total_kb = get32(body + 14);
+	stats.mem_avail_kb = get32(body + 18);
+	stats.disk_total_mb = get32(body + 22);
+	stats.disk_free_mb = get32(body + 26);
 	memcpy(stats.kernel, body + 30, 63);
 	stats.kernel[63] = 0;
 	have_stats = TRUE;
 }
 
-/* ------------------------------------------------ */
-/* a314.device client                                */
-/* ------------------------------------------------ */
-
-static struct MsgPort *a314_mp;		/* async request/read completions */
-static struct MsgPort *sync_mp;		/* reset completions */
-static struct A314_IORequest *a314_sync;
-static struct A314_IORequest *a314_req;	/* connect and stats requests */
-static struct A314_IORequest *a314_read;
-
-static ULONG a314_socket;
-static BOOL a314_opened = FALSE;
-static BOOL connected = FALSE;
-static BOOL read_pending = FALSE;
-static BOOL req_pending = FALSE;
-static BOOL req_is_connect = FALSE;
-static ULONG req_stall = 0;
-static UBYTE req_buf;
-
-static UBYTE read_buf[READ_CHUNK_SIZE];
-static UBYTE frame_buf[FRAME_LEN];
-static ULONG frame_have = 0;
-
-static ULONG connect_wait = 0;
-
-static void start_cmd(struct A314_IORequest *ior, UWORD cmd, char *buf, int len)
+/* Bytes read: gathered into frames. TRUE when a frame was completed. */
+static BOOL take_bytes(const UBYTE *p, int n)
 {
-	ior->a314_Request.io_Command = cmd;
-	ior->a314_Request.io_Error = 0;
-	ior->a314_Socket = a314_socket;
-	ior->a314_Buffer = buf;
-	ior->a314_Length = len;
-	SendIO((struct IORequest *)ior);
-}
-
-static BYTE sync_cmd(struct A314_IORequest *ior, UWORD cmd, char *buf, int len)
-{
-	start_cmd(ior, cmd, buf, len);
-	return WaitIO((struct IORequest *)ior);
-}
-
-static void start_read(void)
-{
-	start_cmd(a314_read, A314_READ, (char *)read_buf, READ_CHUNK_SIZE);
-	read_pending = TRUE;
-}
-
-/* Connects and stats requests run asynchronously so that a slow or
- * dead Pi never blocks the user interface: the device only answers a
- * request once the Pi does, and AbortIO is a no-op on a314.device, so
- * a synchronous wait could hang the whole application. */
-
-static void a314_start_connect(void)
-{
-	a314_socket++;
-	start_cmd(a314_req, A314_CONNECT, (char *)SERVICE_NAME,
-		strlen(SERVICE_NAME));
-	req_pending = TRUE;
-	req_is_connect = TRUE;
-}
-
-static void a314_start_stats_request(void)
-{
-	req_buf = REQ_STATS;
-	start_cmd(a314_req, A314_WRITE, (char *)&req_buf, 1);
-	req_pending = TRUE;
-	req_is_connect = FALSE;
-}
-
-static void handle_req_done(void)
-{
-	BYTE err = a314_req->a314_Request.io_Error;
-
-	req_pending = FALSE;
-	req_stall = 0;
-
-	if (req_is_connect)
+	BOOL done = FALSE;
+	while (n > 0)
 	{
-		if (err == A314_CONNECT_OK)
+		ULONG want = 4, take;
+		if (frame_have >= 4)
 		{
-			connected = TRUE;
-			connect_wait = 0;
-			frame_have = 0;
-			ui_status("Connected");
-			start_read();
-
-			/* Fetch the first stats frame without waiting for a tick. */
-			a314_start_stats_request();
+			ULONG len = get32(frame);
+			want = 4 + (len > MAX_BODY ? MAX_BODY : len);
 		}
-		else
-		{
-			ui_status("Waiting for Pi");
-		}
-	}
-	else if (connected && err != A314_WRITE_OK)
-	{
-		connected = FALSE;
-		ui_status("Disconnected - retrying");
-	}
-}
-
-static void consume(UBYTE *p, int len)
-{
-	while (len > 0)
-	{
-		int take = (int)(FRAME_LEN - frame_have);
-
-		if (take > len)
-			take = len;
-
-		memcpy(frame_buf + frame_have, p, take);
+		take = want - frame_have;
+		if (take > (ULONG)n)
+			take = n;
+		memcpy(frame + frame_have, p, take);
 		frame_have += take;
 		p += take;
-		len -= take;
-
-		if (frame_have >= 4 && rd32(frame_buf) != BODY_LEN)
+		n -= take;
+		if (frame_have == want && want > 4)
 		{
-			/* lost sync; drop and resync on the next frame */
+			take_frame(frame + 4, want - 4);
 			frame_have = 0;
+			awaiting = FALSE;
+			done = TRUE;
 		}
-		else if (frame_have == FRAME_LEN)
+		else if (frame_have == 4 && get32(frame) == 0)
+			frame_have = 0;
+	}
+	return done;
+}
+
+/* Handles what came back from a314.device. TRUE when new statistics came. */
+static BOOL handle_a314_port(void)
+{
+	struct Message *m;
+	BOOL lost = FALSE, got = FALSE;
+
+	while ((m = GetMsg(mp)) != NULL)
+	{
+		if (m == (struct Message *)cmsg)
 		{
-			if (frame_buf[4] == 1)
+			BYTE err = cmsg->a314_Request.io_Error;
+			pending_connect = FALSE;
+			if (err != A314_CONNECT_OK)
 			{
-				decode_stats(frame_buf + 4);
-				ui_stats();
+				strcpy(conn_msg, err == A314_CONNECT_UNKNOWN_SERVICE ?
+					"The Pi has no pistats service" :
+					"Cannot connect to the Pi");
+				continue;
 			}
+			connected = TRUE;
 			frame_have = 0;
+			conn_msg[0] = 0;
+			start_read();
+			send_request();
+		}
+		else if (m == (struct Message *)wmsg)
+		{
+			pending_write = FALSE;
+			if (wmsg->a314_Request.io_Error != A314_WRITE_OK && connected)
+				lost = TRUE;
+		}
+		else if (m == (struct Message *)rmsg)
+		{
+			pending_read = FALSE;
+			if (rmsg->a314_Request.io_Error != A314_READ_OK)
+			{
+				if (connected)
+					lost = TRUE;
+				continue;
+			}
+			if (take_bytes(arbuf, rmsg->a314_Length))
+				got = TRUE;
+			if (connected && !lost)
+				start_read();
 		}
 	}
+
+	if (lost)
+	{
+		disconnect();
+		strcpy(conn_msg, "Lost the connection - trying again");
+	}
+	return got;
 }
 
-static void handle_read_done(void)
+static void start_timer(ULONG ms)
 {
-	read_pending = FALSE;
-
-	if (!connected)
-		return;
-
-	if (a314_read->a314_Request.io_Error == A314_READ_OK)
-	{
-		consume(read_buf, a314_read->a314_Length);
-		if (connected)
-			start_read();
-	}
-	else
-	{
-		/* A314_READ_EOS or A314_READ_RESET */
-		connected = FALSE;
-		ui_status("Disconnected - retrying");
-	}
+	treq->tr_node.io_Command = TR_ADDREQUEST;
+	treq->tr_time.tv_secs = ms / 1000;
+	treq->tr_time.tv_micro = (ms % 1000) * 1000;
+	SendIO((struct IORequest *)treq);
+	timer_pending = TRUE;
 }
 
-/* RESET is answered immediately by the device and completes every
- * pending request on the socket (a314.device cannot abort requests).
- * Once RESET has been sent, WaitIO on a pending request always
- * returns at once. */
-static void a314_hard_reset(void)
+static void stop_timer(void)
 {
-	sync_cmd(a314_sync, A314_RESET, NULL, 0);
-
-	if (req_pending)
+	if (timer_pending)
 	{
-		WaitIO((struct IORequest *)a314_req);
-		req_pending = FALSE;
+		AbortIO((struct IORequest *)treq);
+		WaitIO((struct IORequest *)treq);
+		timer_pending = FALSE;
 	}
-	if (read_pending)
-	{
-		WaitIO((struct IORequest *)a314_read);
-		read_pending = FALSE;
-	}
-	req_stall = 0;
-	connected = FALSE;
+	/* The aborted request's signal must not look like the next one's */
+	SetSignal(0, 1L << tport->mp_SigBit);
 }
 
-static void a314_disconnect(void)
-{
-	if (connected || req_pending || read_pending)
-		a314_hard_reset();
-}
+/* ---------------------------------------------------------------------- */
+/* The window                                                             */
 
-/* Drain completed a314 device requests from the reply port. */
-static void handle_a314_port(void)
-{
-	struct Message *msg;
-	while ((msg = GetMsg(a314_mp)) != NULL)
-	{
-		if (msg == (struct Message *)a314_read)
-			handle_read_done();
-		else if (msg == (struct Message *)a314_req)
-			handle_req_done();
-	}
-}
+static const char *refresh_labels[] = { "0.5 s", "1 s", "2 s", "5 s", "10 s", "30 s", NULL };
+static const ULONG refresh_values[] = { 500, 1000, 2000, 5000, 10000, 30000 };
+#define NREFRESH 6
 
-/* ------------------------------------------------ */
-/* Refresh timer                                     */
-/* ------------------------------------------------ */
-
-static struct MsgPort *timer_mp;
-static struct timerequest *timer_ior;
 static ULONG refresh_ms = DEF_REFRESH_MS;
 
-static void arm_timer(void)
+static struct Gui *gui = NULL;
+static int shown_cores = 0;
+static struct GuiItem items[2 * MAX_CORES + 8];
+static int nitems;
+static char cpu_labels[MAX_CORES][8];
+static char cpu_text[MAX_CORES][8];
+static char mem_text[32], disk_text[32], msg_text[64];
+static int bar_shown[MAX_CORES + 2];	/* filled width; -1: not drawn yet */
+static UBYTE fill_pen = 3, back_pen = 0;
+static BOOL quit = FALSE;
+
+static const struct GuiMenu menus[] =
 {
-	timer_ior->tr_node.io_Command = TR_ADDREQUEST;
-	timer_ior->tr_node.io_Error = 0;
-	timer_ior->tr_time.tv_secs = refresh_ms / 1000;
-	timer_ior->tr_time.tv_micro = (refresh_ms % 1000) * 1000;
-	SendIO((struct IORequest *)timer_ior);
-}
-
-static void handle_timer(void)
-{
-	BOOL fired = FALSE;
-
-	while (GetMsg(timer_mp) != NULL)
-		fired = TRUE;
-
-	if (!fired)
-		return;
-
-	if (req_pending)
-	{
-		/* A connect or write is still unanswered; if the Pi stays
-		 * silent for too long, drop the socket and retry. */
-		if (++req_stall >= REQ_STALL_TICKS)
-		{
-			a314_hard_reset();
-			connect_wait = CONNECT_RETRY_TICKS;
-			ui_status("Waiting for Pi");
-		}
-	}
-	else if (!connected)
-	{
-		if (connect_wait == 0)
-		{
-			a314_start_connect();
-			connect_wait = CONNECT_RETRY_TICKS;
-		}
-		else
-		{
-			connect_wait--;
-			ui_status("Waiting for Pi");
-		}
-	}
-	else
-	{
-		a314_start_stats_request();
-	}
-
-	arm_timer();
-}
-
-/* ------------------------------------------------ */
-/* MUI user interface                                */
-/* ------------------------------------------------ */
-
-static Object *m_app;
-static Object *m_win;
-static Object *m_coregroup;
-static Object *m_corerow[MAX_CORES];
-static Object *m_coregauge[MAX_CORES];
-static Object *m_kernel, *m_status;
-static Object *m_memgauge, *m_memtxt, *m_diskgauge, *m_disktxt;
-static Object *m_slider, *m_slidertxt;
-static Object *m_menu_about, *m_menu_quit;
-static UBYTE m_cores_shown = MAX_CORES;	/* every row starts as a group member */
-
-static char slider_buf[16];
-
-static ULONG refresh_changed(__reg("a0") struct Hook *hook, __reg("a2") Object *obj, __reg("a1") APTR msg)
-{
-	ULONG v = refresh_ms;
-	get(m_slider, MUIA_Numeric_Value, &v);
-	if (v < MIN_REFRESH_MS)
-		v = MIN_REFRESH_MS;
-	if (v > MAX_REFRESH_MS)
-		v = MAX_REFRESH_MS;
-	refresh_ms = v;
-	sprintf(slider_buf, "%ld ms", (long)v);
-	set(m_slidertxt, MUIA_Text_Contents, (ULONG)slider_buf);
-	return 0;
-}
-
-static struct Hook refresh_hook = {
-	{NULL, NULL}, (HOOKFUNC)refresh_changed, NULL, NULL
+	{ GUI_MENU_TITLE, 0, 0, "Project" },
+	{ GUI_MENU_ITEM, 'Q', ID_QUIT, "Quit" },
+	{ GUI_MENU_END, 0, 0, NULL }
 };
 
-void ui_status(const char *s)
+static void add_item(UWORD kind, UWORD id, int x, int y, int w, const char *label)
 {
-	if (m_app)
-		set(m_status, MUIA_Text_Contents, (ULONG)s);
-	else
-		gt_status(s);
+	struct GuiItem *it = &items[nitems++];
+	it->kind = kind;
+	it->id = id;
+	it->x = x;
+	it->y = y;
+	it->w = w;
+	it->h = 0;
+	it->label = label;
+	it->max = 0;
 }
 
-static void mui_stats(void)
+static int refresh_choice(void)
 {
 	int i;
+	for (i = 0; i < NREFRESH - 1 && refresh_values[i] < refresh_ms; i++)
+		;
+	return i;
+}
 
-	if (!have_stats || !m_app)
+/* A bar of a fraction (n of total); only the part that changed is drawn */
+static void draw_bar(int bar, UWORD id, ULONG n, ULONG total)
+{
+	struct RastPort *rp = gui_window(gui)->RPort;
+	int x, y, w, h, fw;
+
+	gui_area(gui, id, &x, &y, &w, &h);
+	if (w <= 0 || h <= 0)
 		return;
-
-	set(m_kernel, MUIA_Text_Contents, (ULONG)stats.kernel);
-
-	if (stats.ncores != m_cores_shown)
+	while (total > 0x10000)		/* keep n * w within 32 bits */
 	{
-		/* Resize the group to hold exactly one row per real core.
-		 * Hiding surplus rows with MUIA_ShowMe proved unreliable
-		 * (the group could end up collapsed and empty), so they are
-		 * physically removed instead and re-added if the reported
-		 * count ever grows.  A corrupt ncores of zero keeps all
-		 * rows rather than emptying the group. */
-		UBYTE want = stats.ncores ? stats.ncores : MAX_CORES;
-
-		DoMethod(m_coregroup, MUIM_Group_InitChange);
-		for (i = m_cores_shown; i < want; i++)
-			DoMethod(m_coregroup, OM_ADDMEMBER, (ULONG)m_corerow[i]);
-		for (i = want; i < m_cores_shown; i++)
-			DoMethod(m_coregroup, OM_REMMEMBER, (ULONG)m_corerow[i]);
-		DoMethod(m_coregroup, MUIM_Group_ExitChange);
-		m_cores_shown = want;
+		total >>= 4;
+		n >>= 4;
 	}
-
-	for (i = 0; i < stats.ncores; i++)
-		set(m_coregauge[i], MUIA_Gauge_Current, (ULONG)stats.cpu[i]);
-
-	if (stats.mem_total_kb)
+	fw = total ? (int)(n * w / total) : 0;
+	if (fw > w)
+		fw = w;
+	if (bar_shown[bar] < 0)
 	{
-		ULONG used = stats.mem_total_kb - stats.mem_avail_kb;
-		ULONG pct = (used * 100 + stats.mem_total_kb / 2) / stats.mem_total_kb;
-		static char buf[32];
-		set(m_memgauge, MUIA_Gauge_Current, pct);
-		sprintf(buf, "%ld / %ld MB", (long)(used / 1024), (long)(stats.mem_total_kb / 1024));
-		set(m_memtxt, MUIA_Text_Contents, (ULONG)buf);
+		SetAPen(rp, back_pen);
+		RectFill(rp, x, y, x + w - 1, y + h - 1);
+		bar_shown[bar] = 0;
 	}
-
-	if (stats.disk_total_mb)
+	if (fw > bar_shown[bar])
 	{
-		ULONG used = stats.disk_total_mb - stats.disk_free_mb;
-		ULONG pct = (used * 100 + stats.disk_total_mb / 2) / stats.disk_total_mb;
-		static char buf[32];
-		set(m_diskgauge, MUIA_Gauge_Current, pct);
-		sprintf(buf, "%ld / %ld MB", (long)used, (long)stats.disk_total_mb);
-		set(m_disktxt, MUIA_Text_Contents, (ULONG)buf);
+		SetAPen(rp, fill_pen);
+		RectFill(rp, x + bar_shown[bar], y, x + fw - 1, y + h - 1);
+	}
+	else if (fw < bar_shown[bar])
+	{
+		SetAPen(rp, back_pen);
+		RectFill(rp, x + fw, y, x + bar_shown[bar] - 1, y + h - 1);
+	}
+	bar_shown[bar] = fw;
+}
+
+/* used of total, in GB with a decimal from 1 GB on, else in MB */
+static void amount(char *s, ULONG used_mb, ULONG total_mb)
+{
+	if (total_mb >= 1024)
+		sprintf(s, "%lu.%lu / %lu.%lu GB", used_mb / 1024, used_mb % 1024 * 10 / 1024,
+			total_mb / 1024, total_mb % 1024 * 10 / 1024);
+	else
+		sprintf(s, "%lu / %lu MB", used_mb, total_mb);
+}
+
+static void show_stats(void)
+{
+	int i;
+	ULONG used;
+
+	if (!gui || !have_stats)
+		return;
+	gui_set_text(gui, ID_KERNEL, stats.kernel);
+	for (i = 0; i < shown_cores && i < stats.ncores; i++)
+	{
+		sprintf(cpu_text[i], "%d%%", (int)stats.cpu[i]);
+		gui_set_text(gui, ID_CPU_TEXT + i, cpu_text[i]);
+		draw_bar(i, ID_CPU + i, stats.cpu[i], 100);
+	}
+	used = stats.mem_total_kb - (stats.mem_avail_kb < stats.mem_total_kb ? stats.mem_avail_kb : stats.mem_total_kb);
+	amount(mem_text, used / 1024, stats.mem_total_kb / 1024);
+	gui_set_text(gui, ID_MEM_TEXT, mem_text);
+	draw_bar(MAX_CORES, ID_MEM, used, stats.mem_total_kb);
+	used = stats.disk_total_mb - (stats.disk_free_mb < stats.disk_total_mb ? stats.disk_free_mb : stats.disk_total_mb);
+	amount(disk_text, used, stats.disk_total_mb);
+	gui_set_text(gui, ID_DISK_TEXT, disk_text);
+	draw_bar(MAX_CORES + 1, ID_DISK, used, stats.disk_total_mb);
+}
+
+static void show_msg(void)
+{
+	if (gui && strcmp(msg_text, conn_msg) != 0)
+	{
+		strcpy(msg_text, conn_msg);
+		gui_set_text(gui, ID_MSG, msg_text);
 	}
 }
 
-/* Re-add any CPU rows that were removed from the group so that the
- * whole object tree is freed again when the application is disposed. */
-static void mui_reattach_rows(void)
+/* The screen's own pens for the bars (2.04 and later) */
+static void get_pens(void)
 {
-	if (m_coregroup && m_cores_shown != MAX_CORES)
+	struct Screen *scr = gui_window(gui)->WScreen;
+	if (IntuitionBase->LibNode.lib_Version >= 36)
 	{
-		int i;
-
-		DoMethod(m_coregroup, MUIM_Group_InitChange);
-		for (i = m_cores_shown; i < MAX_CORES; i++)
-			DoMethod(m_coregroup, OM_ADDMEMBER, (ULONG)m_corerow[i]);
-		DoMethod(m_coregroup, MUIM_Group_ExitChange);
+		struct DrawInfo *dri = GetScreenDrawInfo(scr);
+		if (dri)
+		{
+			fill_pen = dri->dri_Pens[FILLPEN];
+			back_pen = dri->dri_Pens[BACKGROUNDPEN];
+			FreeScreenDrawInfo(scr, dri);
+		}
 	}
 }
 
-#define CPU_ROW(n) \
-	Child, m_corerow[n] = HGroup, \
-		Child, Label("Core " #n), \
-		Child, m_coregauge[n] = GaugeObject, \
-			GaugeFrame, \
-			MUIA_Gauge_Max, 100, \
-			MUIA_Gauge_Current, 0, \
-			MUIA_Gauge_Horiz, TRUE, \
-			MUIA_Gauge_InfoText, "%ld%%", \
-		End, \
-	End,
-
-static BOOL mui_main(void)
+/* Opens the window with a bar for each of n cores (again, when the Pi
+   turns out to have another number) */
+static BOOL open_window(int n)
 {
-	m_app = ApplicationObject,
-		MUIA_Application_Title, (ULONG)APPNAME,
-		MUIA_Application_Version, (ULONG)verstag,
-		MUIA_Application_Copyright, (ULONG)"(C) 2026 Jeremy Bauer",
-		MUIA_Application_Author, (ULONG)"Jeremy Bauer",
-		MUIA_Application_Description, (ULONG)"Raspberry Pi system information",
-		MUIA_Application_Base, (ULONG)"PISTATS",
-		MUIA_Application_SingleTask, TRUE,
-		MUIA_Application_Menustrip, MenustripObject,
-			MUIA_Family_Child, MenuObject,
-				MUIA_Menu_Title, (ULONG)"Project",
-				MUIA_Family_Child, m_menu_about = MenuitemObject,
-					MUIA_Menuitem_Title, (ULONG)"About",
-				End,
-				MUIA_Family_Child, m_menu_quit = MenuitemObject,
-					MUIA_Menuitem_Title, (ULONG)"Quit",
-					MUIA_Menuitem_Shortcut, (ULONG)"Q",
-				End,
-			End,
-		End,
-		SubWindow, m_win = WindowObject,
-			MUIA_Window_Title, (ULONG)APPNAME,
-			MUIA_Window_ID, MAKE_ID('A', '3', 'I', 'N'),
-			WindowContents, ScrollgroupObject,
-				MUIA_Scrollgroup_FreeHoriz, FALSE,
-				MUIA_Scrollgroup_FreeVert, TRUE,
-				MUIA_Scrollgroup_Contents, VGroupV,
-				Child, VGroup,
-					GroupFrameT("Raspberry Pi"),
-					Child, ColGroup(2),
-						Child, Label("Kernel"),
-						Child, m_kernel = TextObject,
-							TextFrame,
-							MUIA_Text_Contents, (ULONG)"-",
-						End,
-						Child, Label("Status"),
-						Child, m_status = TextObject,
-							TextFrame,
-							MUIA_Text_Contents, (ULONG)"Connecting",
-						End,
-					End,
-				End,
-				Child, m_coregroup = VGroup,
-					GroupFrameT("CPU usage"),
-					CPU_ROW(0)
-					CPU_ROW(1)
-					CPU_ROW(2)
-					CPU_ROW(3)
-					CPU_ROW(4)
-					CPU_ROW(5)
-					CPU_ROW(6)
-					CPU_ROW(7)
-				End,
-				Child, VGroup,
-					GroupFrameT("Memory"),
-					Child, ColGroup(3),
-						Child, Label("Use"),
-						Child, m_memgauge = GaugeObject,
-							GaugeFrame,
-							MUIA_Gauge_Max, 100,
-							MUIA_Gauge_Current, 0,
-							MUIA_Gauge_Horiz, TRUE,
-							MUIA_Gauge_InfoText, (ULONG)"%ld%% in use",
-						End,
-						Child, m_memtxt = TextObject,
-							MUIA_Text_Contents, (ULONG)"-",
-							MUIA_FixWidthTxt, (ULONG)"00000 / 00000 MB",
-						End,
-					End,
-				End,
-				Child, VGroup,
-					GroupFrameT("Disk (/)"),
-					Child, ColGroup(3),
-						Child, Label("Use"),
-						Child, m_diskgauge = GaugeObject,
-							GaugeFrame,
-							MUIA_Gauge_Max, 100,
-							MUIA_Gauge_Current, 0,
-							MUIA_Gauge_Horiz, TRUE,
-							MUIA_Gauge_InfoText, (ULONG)"%ld%% in use",
-						End,
-						Child, m_disktxt = TextObject,
-							MUIA_Text_Contents, (ULONG)"-",
-							MUIA_FixWidthTxt, (ULONG)"00000 / 00000 MB",
-						End,
-					End,
-				End,
-				Child, VGroup,
-					GroupFrameT("Options"),
-					Child, ColGroup(3),
-						Child, Label("Refresh"),
-						Child, m_slider = SliderObject,
-							MUIA_Numeric_Min, MIN_REFRESH_MS,
-							MUIA_Numeric_Max, MAX_REFRESH_MS,
-							MUIA_Numeric_Value, refresh_ms,
-							MUIA_ShortHelp, (ULONG)"Statistics refresh interval in milliseconds",
-						End,
-						Child, m_slidertxt = TextObject,
-							MUIA_Text_Contents, (ULONG)"",
-							MUIA_FixWidthTxt, (ULONG)"30000 ms",
-						End,
-					End,
-				End,
-			End,
-			End,
-		End,
-	End;
+	int i, y;
 
-	if (!m_app)
+	gui_close(gui);
+	gui = NULL;
+	nitems = 0;
+	add_item(GUI_TEXT, ID_KERNEL, 8, 0, 37, "Kernel");
+	for (i = 0; i < n; i++)
+	{
+		sprintf(cpu_labels[i], "CPU %d", i + 1);
+		cpu_text[i][0] = 0;
+		add_item(GUI_AREA, ID_CPU + i, 8, 1 + i, 20, cpu_labels[i]);
+		add_item(GUI_TEXT, ID_CPU_TEXT + i, 29, 1 + i, 16, NULL);
+	}
+	y = 1 + n;
+	add_item(GUI_AREA, ID_MEM, 8, y, 20, "Memory");
+	add_item(GUI_TEXT, ID_MEM_TEXT, 29, y, 16, NULL);
+	add_item(GUI_AREA, ID_DISK, 8, y + 1, 20, "Disk");
+	add_item(GUI_TEXT, ID_DISK_TEXT, 29, y + 1, 16, NULL);
+	add_item(GUI_CYCLE, ID_REFRESH, 8, y + 3, 12, "_Refresh");
+	add_item(GUI_TEXT, ID_MSG, 0, y + 4, 45, NULL);
+	mem_text[0] = disk_text[0] = msg_text[0] = 0;
+
+	gui = gui_open("PiStats", items, nitems, menus);
+	if (!gui)
 		return FALSE;
-
-	sprintf(slider_buf, "%ld ms", (long)refresh_ms);
-	set(m_slidertxt, MUIA_Text_Contents, (ULONG)slider_buf);
-
-	DoMethod(m_win, MUIM_Notify, MUIA_Window_CloseRequest, TRUE,
-		(ULONG)m_app, 2, MUIM_Application_ReturnID,
-		MUIV_Application_ReturnID_Quit);
-
-	DoMethod(m_app, MUIM_Notify, MUIA_Application_DoubleStart, MUIV_EveryTime,
-		(ULONG)m_app, 3, MUIM_Set, MUIA_Application_Iconified, FALSE);
-
-	DoMethod(m_app, MUIM_Notify, MUIA_Application_DoubleStart, MUIV_EveryTime,
-		(ULONG)m_win, 1, MUIM_Window_ToFront);
-
-	DoMethod(m_menu_quit, MUIM_Notify, MUIA_Menuitem_Trigger, MUIV_EveryTime,
-		(ULONG)m_app, 2, MUIM_Application_ReturnID,
-		MUIV_Application_ReturnID_Quit);
-
-	DoMethod(m_menu_about, MUIM_Notify, MUIA_Menuitem_Trigger, MUIV_EveryTime,
-		(ULONG)m_app, 2, MUIM_Application_AboutMUI, (ULONG)m_win);
-
-	DoMethod(m_slider, MUIM_Notify, MUIA_Numeric_Value, MUIV_EveryTime,
-		(ULONG)m_app, 2, MUIM_CallHook, (ULONG)&refresh_hook);
-
-	if (a314_opened)
-		a314_start_connect();
-	arm_timer();
-
-	set(m_win, MUIA_Window_Open, TRUE);
-
-	{
-		ULONG is_open = 0;
-		get(m_win, MUIA_Window_Open, &is_open);
-
-		if (is_open)
-		{
-			ULONG a314sig = 1L << a314_mp->mp_SigBit;
-			ULONG timersig = 1L << timer_mp->mp_SigBit;
-			ULONG signals = 0;
-
-			while (DoMethod(m_app, MUIM_Application_NewInput, &signals)
-				!= MUIV_Application_ReturnID_Quit)
-			{
-				/* MUIM_Application_NewInput expects signals to hold
-				 * the result of Wait() (or 0), so reuse it. */
-				signals = Wait(signals | a314sig | timersig |
-					SIGBREAKF_CTRL_C);
-
-				if (signals & a314sig)
-					handle_a314_port();
-				if (signals & timersig)
-					handle_timer();
-				if (signals & SIGBREAKF_CTRL_C)
-					break;
-			}
-		}
-		else
-		{
-			mui_reattach_rows();
-			MUI_DisposeObject(m_app);
-			m_app = NULL;
-			return FALSE;
-		}
-	}
-
-	set(m_win, MUIA_Window_Open, FALSE);
-	mui_reattach_rows();
-	MUI_DisposeObject(m_app);
-	m_app = NULL;
+	shown_cores = n;
+	for (i = 0; i < MAX_CORES + 2; i++)
+		bar_shown[i] = -1;
+	gui_set_cycle(gui, ID_REFRESH, refresh_labels, NREFRESH, refresh_choice());
+	get_pens();
 	return TRUE;
 }
 
-/* ------------------------------------------------ */
-/* GadTools / Intuition fallback UI                  */
-/* ------------------------------------------------ */
+/* ---------------------------------------------------------------------- */
+/* Arguments                                                              */
 
-#define GT_W		380
-#define GT_LAB_X	8
-#define GT_LAB_W	60
-#define GT_BAR_X	72
-#define GT_BAR_W	200
-#define GT_VAL_X	280
-#define GT_ROW_H	16
+static BOOL txt_mode = FALSE;
 
-#define GT_ROW_KERNEL	0
-#define GT_ROW_STATUS	1
-#define GT_ROW_HDR	2	/* "CPU usage" header */
-#define GT_ROW_CORE0	3	/* 8 core rows */
-#define GT_ROW_MEM	(GT_ROW_CORE0 + MAX_CORES)
-#define GT_ROW_DISK	(GT_ROW_MEM + 1)
-#define GT_ROW_SLIDER	(GT_ROW_DISK + 2)
-
-static struct Window *gt_win;
-static struct Screen *gt_screen;
-static APTR gt_vi;
-static struct Gadget *gt_glist;	/* head of the GadTools gadget list */
-static struct Gadget *gt_slider;
-static int gt_xoff, gt_yoff;	/* window border sizes: RPort (0,0) is the
-				 * top-left of the whole window, so all
-				 * drawing must be shifted into the inner
-				 * area by the border dimensions */
-static char gt_status_text[64] = "Connecting";
-
-static void gt_text(int row, int x, const char *s, int clearw)
+static BOOL is_word(const char *s, const char *w)
 {
-	struct RastPort *rp = gt_win->RPort;
-	int y = gt_yoff + 8 + row * GT_ROW_H + 11;
-
-	x += gt_xoff;
-	if (clearw)
-	{
-		SetAPen(rp, 0);
-		RectFill(rp, x, y - 9, x + clearw - 1, y + 2);
-	}
-	Move(rp, x, y);
-	SetAPen(rp, 1);
-	Text(rp, (char *)s, strlen(s));
+	while (*w)
+		if ((*s++ | 0x20) != (*w++ | 0x20))
+			return FALSE;
+	return *s == 0 || *s == '=';
 }
 
-static void gt_bar(int row, int pct)
+static void set_refresh(const char *s)
 {
-	struct RastPort *rp = gt_win->RPort;
-	int x = gt_xoff + GT_BAR_X;
-	int y = gt_yoff + 8 + row * GT_ROW_H + 3;
-	int w = GT_BAR_W;
-	int h = 10;
-	int fill = (w - 2) * pct / 100;
-
-	SetAPen(rp, 1);
-	RectFill(rp, x, y, x + w - 1, y + h - 1);
-	SetAPen(rp, 0);
-	RectFill(rp, x + 1 + fill, y + 1, x + w - 2, y + h - 2);
+	long ms = atol(s);
+	refresh_ms = ms < MIN_REFRESH_MS ? MIN_REFRESH_MS : ms > MAX_REFRESH_MS ? MAX_REFRESH_MS : ms;
 }
 
-void gt_status(const char *s)
-{
-	if (!gt_win)
-	{
-		strncpy(gt_status_text, s, sizeof(gt_status_text) - 1);
-		gt_status_text[sizeof(gt_status_text) - 1] = 0;
-		return;
-	}
-	strncpy(gt_status_text, s, sizeof(gt_status_text) - 1);
-	gt_status_text[sizeof(gt_status_text) - 1] = 0;
-	gt_text(GT_ROW_STATUS, GT_BAR_X, gt_status_text, GT_W - GT_BAR_X - 8);
-}
-
-static void gt_stats(void)
+/* From the shell: REFRESH=<ms>, REFRESH <ms> and TXT (MUI and GT, of the
+   earlier PiStats, are ignored). From Workbench: the REFRESH ToolType. */
+static void read_args(int argc, char **argv)
 {
 	int i;
-	char buf[64];
 
-	if (!have_stats || !gt_win)
-		return;
-
-	gt_text(GT_ROW_KERNEL, GT_BAR_X, stats.kernel, GT_W - GT_BAR_X - 8);
-
-	for (i = 0; i < MAX_CORES; i++)
+	if (!_WBenchMsg)
 	{
-		if (i < stats.ncores)
+		for (i = 1; i < argc; i++)
 		{
-			sprintf(buf, "%d%%", (int)stats.cpu[i]);
-			gt_bar(GT_ROW_CORE0 + i, stats.cpu[i]);
-			gt_text(GT_ROW_CORE0 + i, GT_VAL_X, buf, GT_W - GT_VAL_X - 8);
-		}
-		else
-		{
-			/* clear the whole unused row: label, bar and value */
-			SetAPen(gt_win->RPort, 0);
-			RectFill(gt_win->RPort, gt_xoff + GT_LAB_X,
-				gt_yoff + 8 + (GT_ROW_CORE0 + i) * GT_ROW_H + 2,
-				gt_xoff + GT_W - 9,
-				gt_yoff + 8 + (GT_ROW_CORE0 + i) * GT_ROW_H + 14);
-		}
-	}
-
-	if (stats.mem_total_kb)
-	{
-		ULONG used = stats.mem_total_kb - stats.mem_avail_kb;
-		ULONG pct = (used * 100 + stats.mem_total_kb / 2) / stats.mem_total_kb;
-		gt_bar(GT_ROW_MEM, pct);
-		sprintf(buf, "%ld / %ld MB", (long)(used / 1024), (long)(stats.mem_total_kb / 1024));
-		gt_text(GT_ROW_MEM, GT_VAL_X, buf, GT_W - GT_VAL_X - 8);
-	}
-
-	if (stats.disk_total_mb)
-	{
-		ULONG used = stats.disk_total_mb - stats.disk_free_mb;
-		ULONG pct = (used * 100 + stats.disk_total_mb / 2) / stats.disk_total_mb;
-		gt_bar(GT_ROW_DISK, pct);
-		sprintf(buf, "%ld / %ld MB", (long)used, (long)stats.disk_total_mb);
-		gt_text(GT_ROW_DISK, GT_VAL_X, buf, GT_W - GT_VAL_X - 8);
-	}
-}
-
-static void gt_paint_all(void)
-{
-	struct RastPort *rp = gt_win->RPort;
-	int i;
-	char buf[16];
-
-	SetAPen(rp, 0);
-	RectFill(rp, gt_xoff, gt_yoff, gt_xoff + GT_W - 1,
-		gt_yoff + 8 + GT_ROW_SLIDER * GT_ROW_H);
-
-	gt_text(GT_ROW_KERNEL, GT_LAB_X, "Kernel:", 0);
-	gt_text(GT_ROW_STATUS, GT_LAB_X, "Status:", 0);
-	gt_text(GT_ROW_STATUS, GT_BAR_X, gt_status_text, 0);
-	gt_text(GT_ROW_HDR, GT_LAB_X, "CPU usage:", 0);
-
-	for (i = 0; i < MAX_CORES; i++)
-	{
-		if (have_stats && i >= stats.ncores)
-			continue;
-		sprintf(buf, "Core %d", i);
-		gt_text(GT_ROW_CORE0 + i, GT_LAB_X, buf, 0);
-	}
-
-	gt_text(GT_ROW_MEM, GT_LAB_X, "Memory:", 0);
-	gt_text(GT_ROW_DISK, GT_LAB_X, "Disk (/):", 0);
-	gt_text(GT_ROW_SLIDER, GT_LAB_X, "Refresh:", 0);
-
-	if (have_stats)
-		gt_stats();
-}
-
-static void gt_main(void)
-{
-	struct NewGadget ng;
-	ULONG winsig, a314sig, timersig;
-	BOOL quit = FALSE;
-
-	gt_screen = LockPubScreen(NULL);
-	if (!gt_screen)
-		return;
-
-	gt_vi = GetVisualInfo(gt_screen, TAG_DONE);
-	if (!gt_vi)
-	{
-		UnlockPubScreen(NULL, gt_screen);
-		return;
-	}
-
-	gt_win = OpenWindowTags(NULL,
-		WA_Title, (ULONG)APPNAME,
-		WA_Left, 40, WA_Top, 40,
-		WA_InnerWidth, GT_W,
-		WA_InnerHeight, 8 + (GT_ROW_SLIDER + 2) * GT_ROW_H,
-		WA_IDCMP, IDCMP_CLOSEWINDOW | IDCMP_GADGETUP |
-			IDCMP_REFRESHWINDOW,
-		WA_CloseGadget, TRUE,
-		WA_DragBar, TRUE,
-		WA_DepthGadget, TRUE,
-		WA_Activate, TRUE,
-		WA_PubScreen, (ULONG)gt_screen,
-		TAG_DONE);
-
-	if (!gt_win)
-	{
-		FreeVisualInfo(gt_vi);
-		UnlockPubScreen(NULL, gt_screen);
-		return;
-	}
-
-	static struct TextAttr topaz8 = { "topaz.font", 8, 0, 0 };
-
-	/* Drawing and gadget positions are relative to the whole window,
-	 * so shift everything into the inner area by the border sizes. */
-	gt_xoff = gt_win->BorderLeft;
-	gt_yoff = gt_win->BorderTop;
-
-	memset(&ng, 0, sizeof(ng));
-	ng.ng_LeftEdge = gt_xoff + GT_BAR_X;
-	ng.ng_TopEdge = gt_yoff + 8 + GT_ROW_SLIDER * GT_ROW_H + 3;
-	ng.ng_Width = GT_BAR_W;
-	ng.ng_Height = 12;
-	ng.ng_GadgetText = NULL;
-	ng.ng_TextAttr = &topaz8;
-	ng.ng_GadgetID = 1;
-	ng.ng_Flags = 0;
-	ng.ng_VisualInfo = gt_vi;
-	ng.ng_UserData = NULL;
-
-	/* CreateGadget() requires a non-NULL "previous" gadget, so a
-	 * context gadget is created first to head the list. */
-	gt_glist = NULL;
-	if (CreateContext(&gt_glist))
-	{
-		gt_slider = CreateGadget(SLIDER_KIND, gt_glist, &ng,
-			GTSL_Min, MIN_REFRESH_MS,
-			GTSL_Max, MAX_REFRESH_MS,
-			GTSL_Level, refresh_ms,
-			GTSL_LevelFormat, (ULONG)"%ld ms",
-			GTSL_MaxLevelLen, 8,
-			GTSL_LevelPlace, PLACETEXT_RIGHT,
-			TAG_DONE);
-	}
-
-	if (gt_slider)
-	{
-		AddGList(gt_win, gt_glist, -1, -1, NULL);
-		RefreshGList(gt_glist, gt_win, NULL, -1);
-	}
-
-	if (a314_opened)
-		a314_start_connect();
-	arm_timer();
-	gt_paint_all();
-
-	winsig = 1L << gt_win->UserPort->mp_SigBit;
-	a314sig = 1L << a314_mp->mp_SigBit;
-	timersig = 1L << timer_mp->mp_SigBit;
-
-	while (!quit)
-	{
-		ULONG s = Wait(winsig | a314sig | timersig | SIGBREAKF_CTRL_C);
-
-		if (s & winsig)
-		{
-			struct IntuiMessage *imsg;
-			while ((imsg = (struct IntuiMessage *)GetMsg(gt_win->UserPort)) != NULL)
+			if (is_word(argv[i], "REFRESH"))
 			{
-				ULONG iclass = imsg->Class;
-				struct Gadget *gad = (struct Gadget *)imsg->IAddress;
-				ReplyMsg((struct Message *)imsg);
-
-				if (iclass == IDCMP_CLOSEWINDOW)
-					quit = TRUE;
-				else if (iclass == IDCMP_REFRESHWINDOW)
-				{
-					BeginRefresh(gt_win);
-					gt_paint_all();
-					GT_RefreshWindow(gt_win, NULL);
-					EndRefresh(gt_win, TRUE);
-				}
-				else if (iclass == IDCMP_GADGETUP && gad == gt_slider)
-				{
-					ULONG v = refresh_ms;
-					GT_GetGadgetAttrs(gt_slider, gt_win, NULL,
-						GTSL_Level, (ULONG)&v, TAG_DONE);
-					if (v < MIN_REFRESH_MS)
-						v = MIN_REFRESH_MS;
-					if (v > MAX_REFRESH_MS)
-						v = MAX_REFRESH_MS;
-					refresh_ms = v;
-				}
+				const char *v = strchr(argv[i], '=');
+				if (v)
+					set_refresh(v + 1);
+				else if (i + 1 < argc)
+					set_refresh(argv[++i]);
 			}
+			else if (is_word(argv[i], "TXT"))
+				txt_mode = TRUE;
 		}
-
-		if (s & a314sig)
-			handle_a314_port();
-		if (s & timersig)
-			handle_timer();
-		if (s & SIGBREAKF_CTRL_C)
-			quit = TRUE;
+		return;
 	}
 
-	if (gt_glist)
+	IconBase = OpenLibrary((STRPTR)"icon.library", 33);
+	if (IconBase)
 	{
-		RemoveGList(gt_win, gt_glist, -1);
-		FreeGadgets(gt_glist);
-		gt_glist = NULL;
-		gt_slider = NULL;
-	}
-	CloseWindow(gt_win);
-	gt_win = NULL;
-	FreeVisualInfo(gt_vi);
-	UnlockPubScreen(NULL, gt_screen);
-}
-
-/* Dispatch a stats update to the active UI. */
-static void ui_stats(void)
-{
-	if (m_app)
-		mui_stats();
-	else
-		gt_stats();
-}
-
-/* ------------------------------------------------ */
-/* Console (TXT) mode                                */
-/* ------------------------------------------------ */
-
-static BOOL txt_main(void)
-{
-	ULONG a314sig = 1L << a314_mp->mp_SigBit;
-	ULONG timersig = 1L << timer_mp->mp_SigBit;
-	BOOL ever_connected = FALSE;
-	int i;
-
-	a314_start_connect();
-
-	/* One timeout covers the connect, request and reply; on expiry a
-	 * pending request is retired by a314_disconnect() in cleanup. */
-	timer_ior->tr_node.io_Command = TR_ADDREQUEST;
-	timer_ior->tr_node.io_Error = 0;
-	timer_ior->tr_time.tv_secs = TXT_TIMEOUT_S;
-	timer_ior->tr_time.tv_micro = 0;
-	SendIO((struct IORequest *)timer_ior);
-
-	while (!have_stats)
-	{
-		ULONG s;
-
-		if (!req_pending && !read_pending)
-			break;	/* connect refused or stream ended */
-
-		s = Wait(a314sig | timersig);
-
-		if (s & a314sig)
+		struct WBArg *arg = &_WBenchMsg->sm_ArgList[_WBenchMsg->sm_NumArgs - 1];
+		BPTR old = CurrentDir(arg->wa_Lock);
+		struct DiskObject *dob = GetDiskObject((STRPTR)arg->wa_Name);
+		if (dob)
 		{
-			handle_a314_port();
-			if (connected)
-				ever_connected = TRUE;
+			char *v = (char *)FindToolType((STRPTR *)dob->do_ToolTypes, (STRPTR)"REFRESH");
+			if (v)
+				set_refresh(v);
+			FreeDiskObject(dob);
 		}
-		if (s & timersig)
+		CurrentDir(old);
+		CloseLibrary(IconBase);
+		IconBase = NULL;
+	}
+}
+
+/* ---------------------------------------------------------------------- */
+
+/* Shows a message in the shell, or in a requester when started from
+   Workbench (where there is no shell) */
+static void report(const char *text)
+{
+	if (!_WBenchMsg || !IntuitionBase)
+		printf("%s\n", text);
+	else
+		gui_message(gui, text);
+}
+
+/* TXT: the statistics once, in the shell. The CPU use is that since the
+   request before, and the first request comes straight after connecting,
+   so a second one is made a second later, and its answer is shown (the
+   first, if the second doesn't come). */
+static int txt_main(void)
+{
+	ULONG portsig = 1L << mp->mp_SigBit, tsig = 1L << tport->mp_SigBit;
+	int i, answers = 0;
+	BOOL asked_again = FALSE;
+
+	start_connect();
+	start_timer(TXT_WAIT_S * 1000);
+	while (answers < 2 && (pending_connect || connected))
+	{
+		ULONG sig = Wait(portsig | tsig | SIGBREAKF_CTRL_C);
+		if ((sig & portsig) && handle_a314_port() && ++answers == 1)
+		{
+			stop_timer();
+			start_timer(1000);
+		}
+		if ((sig & tsig) && timer_pending && CheckIO((struct IORequest *)treq))
+		{
+			WaitIO((struct IORequest *)treq);
+			timer_pending = FALSE;
+			if (answers != 1 || asked_again)
+				break;
+			asked_again = TRUE;
+			send_request();
+			start_timer(TXT_WAIT_S * 1000);
+		}
+		if (sig & SIGBREAKF_CTRL_C)
 			break;
 	}
-
 	if (!have_stats)
 	{
-		if (ever_connected)
-			printf("No statistics received\n");
-		else
-			printf("Unable to connect to %s service\n", SERVICE_NAME);
-		return FALSE;
+		printf("%s\n", conn_msg[0] ? conn_msg : "No statistics came from the Pi");
+		return 5;
 	}
 
 	printf("Kernel:  %s\n", stats.kernel);
-	printf("Cores:   %d\n", (int)stats.ncores);
+	printf("Cores:   %d\n", stats.ncores);
 	for (i = 0; i < stats.ncores; i++)
 		printf("Core %d:  %d%% busy\n", i, (int)stats.cpu[i]);
-
 	if (stats.mem_total_kb)
 		printf("Memory:  %ld / %ld MB used, %ld MB available\n",
 			(long)((stats.mem_total_kb - stats.mem_avail_kb) / 1024),
-			(long)(stats.mem_total_kb / 1024),
-			(long)(stats.mem_avail_kb / 1024));
-
+			(long)(stats.mem_total_kb / 1024), (long)(stats.mem_avail_kb / 1024));
 	if (stats.disk_total_mb)
 		printf("Disk:    %ld / %ld MB used, %ld MB free\n",
 			(long)(stats.disk_total_mb - stats.disk_free_mb),
-			(long)stats.disk_total_mb,
-			(long)stats.disk_free_mb);
-
-	return TRUE;
+			(long)stats.disk_total_mb, (long)stats.disk_free_mb);
+	return 0;
 }
 
-/* ------------------------------------------------ */
-/* Startup                                           */
-/* ------------------------------------------------ */
-
-static void parse_args(void)
+static void handle_event(struct GuiEvent *ev)
 {
-	struct Process *proc = (struct Process *)FindTask(NULL);
-
-	if (proc->pr_CLI)
+	if (ev->type == GUI_EV_CLOSE || (ev->type == GUI_EV_MENU && ev->id == ID_QUIT))
+		quit = TRUE;
+	else if (ev->type == GUI_EV_GADGET && ev->id == ID_REFRESH &&
+			ev->value >= 0 && ev->value < NREFRESH)
 	{
-		/* Started from Shell: parse REFRESH/K/N and the UI switches. */
-		LONG result[4];
-		struct RDArgs *args;
+		refresh_ms = refresh_values[ev->value];
+		/* The new interval from now on */
+		stop_timer();
+		start_timer(connected ? refresh_ms : RETRY_MS);
+	}
+}
 
-		result[0] = result[1] = result[2] = result[3] = 0;
-		args = ReadArgs("REFRESH/K/N,MUI/S,GT/S,TXT/S", result, NULL);
-		if (args)
+/* The timer: the next request, or the next try to connect */
+static void handle_timer(void)
+{
+	static ULONG stalled = 0;
+
+	if (!timer_pending || !CheckIO((struct IORequest *)treq))
+		return;
+	WaitIO((struct IORequest *)treq);
+	timer_pending = FALSE;
+	if (!gui)
+	{
+		/* No statistics in time: the window opens without them */
+		if (!open_window(have_stats ? stats.ncores : DEF_CORES))
 		{
-			if (result[0])
-				refresh_ms = *(LONG *)result[0];
-			if (result[3])
-				ui_mode = IF_TXT;
-			else if (result[2])
-				ui_mode = IF_GT;
-			else if (result[1])
-				ui_mode = IF_MUI;
-			FreeArgs(args);
+			quit = TRUE;
+			return;
 		}
+	}
+	if (connected)
+	{
+		if (awaiting)
+		{
+			stalled += refresh_ms;
+			if (stalled >= STALL_MS)
+			{
+				disconnect();
+				strcpy(conn_msg, "The Pi doesn't answer - trying again");
+			}
+		}
+		else
+		{
+			stalled = 0;
+			send_request();
+		}
+	}
+	else if (!pending_connect && a314_open)
+	{
+		stalled = 0;
+		start_connect();
+	}
+	start_timer(connected ? refresh_ms : RETRY_MS);
+}
+
+int main(int argc, char **argv)
+{
+	ULONG portsig, tsig;
+	int rc = 0;
+
+	IntuitionBase = (struct IntuitionBase *)OpenLibrary((STRPTR)"intuition.library", 0);
+	GfxBase = (struct GfxBase *)OpenLibrary((STRPTR)"graphics.library", 0);
+	if (!IntuitionBase || !GfxBase)
+	{
+		rc = 20;
+		goto cleanup;
+	}
+	read_args(argc, argv);
+
+	mp = CreatePort(NULL, 0);
+	tport = CreatePort(NULL, 0);
+	if (mp)
+	{
+		cmsg = (struct A314_IORequest *)CreateExtIO(mp, sizeof(struct A314_IORequest));
+		rmsg = (struct A314_IORequest *)CreateExtIO(mp, sizeof(struct A314_IORequest));
+		wmsg = (struct A314_IORequest *)CreateExtIO(mp, sizeof(struct A314_IORequest));
+		xmsg = (struct A314_IORequest *)CreateExtIO(mp, sizeof(struct A314_IORequest));
+	}
+	if (tport)
+		treq = (struct timerequest *)CreateExtIO(tport, sizeof(struct timerequest));
+	if (!cmsg || !rmsg || !wmsg || !xmsg || !treq)
+	{
+		report("Not enough memory");
+		rc = 20;
+		goto cleanup;
+	}
+	if (OpenDevice((STRPTR)TIMERNAME, UNIT_VBLANK, (struct IORequest *)treq, 0) != 0)
+	{
+		report("Cannot open timer.device");
+		rc = 20;
+		goto cleanup;
+	}
+	timer_open = TRUE;
+
+	if (OpenDevice((STRPTR)A314_NAME, 0, (struct IORequest *)cmsg, 0) == 0)
+	{
+		a314_open = TRUE;
+		memcpy(rmsg, cmsg, sizeof(struct A314_IORequest));
+		memcpy(wmsg, cmsg, sizeof(struct A314_IORequest));
+		memcpy(xmsg, cmsg, sizeof(struct A314_IORequest));
 	}
 	else
+		strcpy(conn_msg, "a314.device is not installed");
+
+	if (txt_mode)
 	{
-		/* Started from Workbench: read the tooltypes. */
-		IconBase = OpenLibrary("icon.library", 36);
-		if (IconBase)
+		if (!a314_open)
 		{
-			struct DiskObject *dobj = GetDiskObject("PROGDIR:" APPNAME);
-			if (dobj)
-			{
-				STRPTR v = FindToolType((CONST_STRPTR *)dobj->do_ToolTypes,
-					"REFRESH");
-				if (v)
-					refresh_ms = atoi(v);
-				if (FindToolType((CONST_STRPTR *)dobj->do_ToolTypes,
-						"TXT"))
-					ui_mode = IF_TXT;
-				else if (FindToolType((CONST_STRPTR *)dobj->do_ToolTypes,
-						"GT"))
-					ui_mode = IF_GT;
-				else if (FindToolType((CONST_STRPTR *)dobj->do_ToolTypes,
-						"MUI"))
-					ui_mode = IF_MUI;
-				FreeDiskObject(dobj);
-			}
-			CloseLibrary(IconBase);
+			printf("%s\n", conn_msg);
+			rc = 10;
 		}
+		else
+			rc = txt_main();
+		goto cleanup;
 	}
 
-	if (refresh_ms < MIN_REFRESH_MS)
-		refresh_ms = MIN_REFRESH_MS;
-	if (refresh_ms > MAX_REFRESH_MS)
-		refresh_ms = MAX_REFRESH_MS;
-}
-
-void cleanup(void) {
-
-	if (a314_opened)
-		a314_disconnect();
-
-	if (timer_ior && timer_ior->tr_node.io_Device)
+	/* The window opens when the Pi has said how many cores it has, or after
+	   FIRST_WAIT_MS without an answer */
+	if (a314_open)
 	{
-		AbortIO((struct IORequest *)timer_ior);
-		WaitIO((struct IORequest *)timer_ior);
-		CloseDevice((struct IORequest *)timer_ior);
+		start_connect();
+		start_timer(FIRST_WAIT_MS);
+	}
+	else if (!open_window(DEF_CORES))
+	{
+		report("Unable to open the window");
+		rc = 20;
+		goto cleanup;
 	}
 
+	portsig = 1L << mp->mp_SigBit;
+	tsig = 1L << tport->mp_SigBit;
+	while (!quit)
+	{
+		ULONG sig, winsig = gui ? gui_signal(gui) : 0;
+		struct GuiEvent ev;
+
+		show_msg();
+		sig = Wait(portsig | tsig | winsig | SIGBREAKF_CTRL_C);
+		if (sig & portsig && handle_a314_port())
+		{
+			if (!gui || stats.ncores != shown_cores)
+			{
+				if (!open_window(stats.ncores))
+				{
+					report("Unable to open the window");
+					rc = 20;
+					break;
+				}
+				if (!timer_pending)
+					start_timer(refresh_ms);
+			}
+			show_stats();
+		}
+		if (sig & tsig)
+			handle_timer();
+		if (gui && (sig & winsig))
+			while (!quit && gui_event(gui, &ev))
+				handle_event(&ev);
+		if (sig & SIGBREAKF_CTRL_C)
+			quit = TRUE;
+	}
+
+cleanup:
+	if (a314_open)
+	{
+		disconnect();
+		CloseDevice((struct IORequest *)cmsg);
+	}
+	if (timer_open)
+	{
+		stop_timer();
+		CloseDevice((struct IORequest *)treq);
+	}
+	gui_close(gui);
+	gui = NULL;
+	if (treq)
+		DeleteExtIO((struct IORequest *)treq);
+	if (tport)
+		DeletePort(tport);
+	if (xmsg)
+		DeleteExtIO((struct IORequest *)xmsg);
+	if (wmsg)
+		DeleteExtIO((struct IORequest *)wmsg);
+	if (rmsg)
+		DeleteExtIO((struct IORequest *)rmsg);
+	if (cmsg)
+		DeleteExtIO((struct IORequest *)cmsg);
+	if (mp)
+		DeletePort(mp);
 	if (GfxBase)
 		CloseLibrary((struct Library *)GfxBase);
 	if (IntuitionBase)
 		CloseLibrary((struct Library *)IntuitionBase);
-
-	if (a314_sync && a314_sync->a314_Request.io_Device)
-		CloseDevice((struct IORequest *)a314_sync);
-
-	if (a314_read)
-		DeleteExtIO((struct IORequest *)a314_read);
-	if (a314_req)
-		DeleteExtIO((struct IORequest *)a314_req);
-	if (a314_sync)
-		DeleteExtIO((struct IORequest *)a314_sync);
-	if (timer_ior)
-		DeleteExtIO((struct IORequest *)timer_ior);
-	if (a314_mp)
-		DeletePort(a314_mp);
-	if (sync_mp)
-		DeletePort(sync_mp);
-	if (timer_mp)
-		DeletePort(timer_mp);
-}
-
-int main(void)
-{
-	int rc = RETURN_OK;
-
-	a314_mp = CreatePort(NULL, 0);
-	sync_mp = CreatePort(NULL, 0);
-	a314_sync = (struct A314_IORequest *)CreateExtIO(sync_mp, sizeof(struct A314_IORequest));
-	a314_req = (struct A314_IORequest *)CreateExtIO(a314_mp, sizeof(struct A314_IORequest));
-	a314_read = (struct A314_IORequest *)CreateExtIO(a314_mp, sizeof(struct A314_IORequest));
-
-	timer_mp = CreatePort(NULL, 0);
-	timer_ior = (struct timerequest *)CreateExtIO(timer_mp, sizeof(struct timerequest));
-
-	if (!a314_mp || !sync_mp || !a314_sync || !a314_req || !a314_read || !timer_mp || !timer_ior)
-	{
-		printf("Unable to create resources\n");
-		cleanup();
-		return RETURN_FAIL;
-	}
-
-	if (OpenDevice(A314_NAME, 0, (struct IORequest *)a314_sync, 0) != 0)
-	{
-		printf("Unable to open " A314_NAME "\n");
-		cleanup();
-		return RETURN_FAIL;
-	}
-	a314_opened = TRUE;
-	memcpy(a314_req, a314_sync, sizeof(struct A314_IORequest));
-	a314_req->a314_Request.io_Message.mn_ReplyPort = a314_mp;
-	memcpy(a314_read, a314_sync, sizeof(struct A314_IORequest));
-	a314_read->a314_Request.io_Message.mn_ReplyPort = a314_mp;
-
-	if (OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)timer_ior, 0) != 0)
-	{
-		printf("Unable to open timer.device\n");
-		cleanup();
-		return RETURN_FAIL;
-	}
-
-	parse_args();
-
-	a314_socket = (ULONG)time(NULL);
-
-	if (ui_mode == IF_TXT)
-	{
-		rc = txt_main() ? RETURN_OK : RETURN_WARN;
-		cleanup();
-		return rc;
-	}
-
-	IntuitionBase = (struct IntuitionBase *)OpenLibrary("intuition.library", 36);
-	if (!IntuitionBase)
-	{
-		printf("PiStats UI mode requires AmigaOS 2.04 or newer\n");
-		cleanup();
-		return RETURN_FAIL;
-	}
-
-	GfxBase = (struct GfxBase *)OpenLibrary("graphics.library", 36);
-	if (!GfxBase)
-	{
-		cleanup();
-		return RETURN_FAIL;
-	}
-
-	{
-		BOOL mui_ok = FALSE;
-
-		if (ui_mode != IF_GT)
-		{
-			MUIMasterBase = OpenLibrary("muimaster.library", 19);
-			if (MUIMasterBase)
-			{
-				mui_ok = mui_main();
-				CloseLibrary(MUIMasterBase);
-				MUIMasterBase = NULL;
-				if (!mui_ok && ui_mode == IF_MUI)
-				{
-					printf("PiStats: unable to open MUI window\n");
-					rc = RETURN_FAIL;
-				}
-			}
-			else if (ui_mode == IF_MUI)
-			{
-				printf("PiStats: muimaster.library V19 not available\n");
-				rc = RETURN_FAIL;
-			}
-		}
-
-		if (!mui_ok && ui_mode != IF_MUI)
-		{
-			GadToolsBase = OpenLibrary("gadtools.library", 36);
-			if (GadToolsBase)
-			{
-				gt_main();
-				CloseLibrary(GadToolsBase);
-				GadToolsBase = NULL;
-			}
-			else
-			{
-				printf("PiStats requires MUI 3.8 or gadtools.library\n");
-				rc = RETURN_FAIL;
-			}
-		}
-	}
-
 	return rc;
 }
