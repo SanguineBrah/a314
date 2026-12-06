@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "a314scsi.h"
+#include "scsi.h"
 #include "alib.h"
 #include "kprintf.h"
 
@@ -130,6 +131,55 @@ static BOOL in_dos_list(struct Library* DOSBase, struct DeviceNode* dn)
     return found;
 }
 
+// The drive a DOS device of ours is on: that of its partition, or, for one
+// mounted from a mountlist (e.g. a CD0 entry of the user's), its unit. NULL
+// for other devices.
+static struct Drive* device_drive(struct A314ScsiBase* base, struct DeviceNode* dn)
+{
+    if (!is_ours(dn))
+    {
+        return NULL;
+    }
+    struct Drive* d = partition_drive(dn);
+    if (d)
+    {
+        return d;
+    }
+    ULONG rem = ((struct FileSysStartupMsg*)BADDR(dn->dn_Startup))->fssm_Unit;
+    UWORD host = 0;
+    while (rem >= A314SCSI_UNIT_STEP && host < A314SCSI_MAX_DRIVES)
+    {
+        rem -= A314SCSI_UNIT_STEP;
+        host++;
+    }
+    return rem == 0 && host < A314SCSI_MAX_DRIVES ? base->drives[host] : NULL;
+}
+
+static BOOL is_cdrom(struct Drive* d)
+{
+    return d && d->devtype == SCSI_PDT_CDROM;
+}
+
+// Is a filesystem already serving this CD-ROM drive? One is if a DOS device
+// other than dn uses the drive, or if anything watches it for disc changes
+// (a filesystem does, also one whose device was dismounted). A drive keeps
+// its filesystem from one disc to the next (it sees the change), so a disc is
+// never mounted a second time, under another name.
+static BOOL cdrom_in_use(struct Library* DOSBase, struct A314ScsiBase* base, struct Drive* d,
+                         struct DeviceNode* dn)
+{
+    Forbid();
+    BOOL used = d->changeints.mlh_Head->mln_Succ != NULL || d->removeints.mlh_Head->mln_Succ != NULL;
+    Permit();
+    struct DosList* dl = LockDosList(LDF_DEVICES | LDF_READ);
+    while (!used && (dl = NextDosEntry(dl, LDF_DEVICES)))
+    {
+        used = (struct DeviceNode*)dl != dn && device_drive(base, (struct DeviceNode*)dl) == d;
+    }
+    UnLockDosList(LDF_DEVICES | LDF_READ);
+    return used;
+}
+
 // Does a volume, or a lock on one, still belong to this handler?
 static BOOL handler_in_use(struct Library* DOSBase, struct MsgPort* port)
 {
@@ -229,7 +279,8 @@ static UWORD retire_orphans(struct Library* DOSBase, struct A314ScsiBase* base, 
         }
 
         fresh[n] = (newmedia & (1 << d->number)) != 0;
-        kept[n] = !fresh[n];
+        // A CD-ROM drive's device stays for the next disc, whatever its size
+        kept[n] = !fresh[n] || is_cdrom(d);
         for (UWORD i = 0; i < count && !kept[n]; i++)
         {
             kept[n] = same_name((const char*)BADDR(dn->dn_Name), (const char*)BADDR(pending[i]->dn_Name)) &&
@@ -406,6 +457,18 @@ void mount_boot_nodes(struct Library* ExpansionBase, struct A314ScsiBase* base)
             {
                 kprintf("a314scsi: %s was mounted at boot\n", name);
                 atboot++;
+                continue;
+            }
+
+            // Starting a second filesystem for a drive while the first is
+            // still taking the new disc in can leave AddDosNode waiting for it
+            // forever, holding the DOS list (and with it every program that
+            // opens a file).
+            struct Drive* d = partition_drive(dn);
+            if (is_cdrom(d) && cdrom_in_use(DOSBase, base, d, dn))
+            {
+                kprintf("a314scsi: %s: the drive has a DOS device already\n", name);
+                free_partition(dn);
                 continue;
             }
 
